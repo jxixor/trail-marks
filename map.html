@@ -1,0 +1,633 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Trip Map</title>
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="vendor/leaflet.css">
+<style>
+/* Layout: map takes the room; a side panel (below the map on a phone) holds the viewer and the trip timeline. */
+:root {
+  --bg: #eef1ec; --surface: #ffffff; --ink: #13201a; --muted: #55665d; --line: #cdd6cf;
+  --blaze: #d9480f; --blaze-ink: #ffffff; --good: #1f7a4d; --bad: #b3261e;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #101a16; --surface: #18251f; --ink: #e9f0ea; --muted: #98aaa0; --line: #2c3d35;
+    --blaze: #f2641f; --blaze-ink: #1a0d05; --good: #5fd19a; --bad: #ff8a80; color-scheme: dark; }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.4 var(--font); display: flex; flex-direction: column; height: 100dvh;
+  padding-top: env(safe-area-inset-top, 0px); }
+[hidden] { display: none !important; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 3px solid var(--blaze); outline-offset: 2px; }
+
+.bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding-block: 8px;
+  padding-left: max(12px, env(safe-area-inset-left, 0px)); padding-right: max(12px, env(safe-area-inset-right, 0px)); border-bottom: 1px solid var(--line); }
+.bar h1 { font-size: 1rem; margin: 0 auto 0 0; letter-spacing: .04em; text-transform: uppercase; }
+.bar h1 a { color: var(--muted); text-decoration: none; font-weight: 600; text-transform: none; letter-spacing: 0; margin-right: 8px; }
+.btn { min-height: 40px; padding: 0 12px; border-radius: 8px; border: 1.5px solid var(--line); background: var(--surface); font-weight: 600; font-size: .9rem; display: inline-flex; align-items: center; }
+.btn.solid { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.btn:disabled { opacity: .45; cursor: default; }
+.menu { position: relative; }
+.menu summary { list-style: none; } .menu summary::-webkit-details-marker { display: none; }
+.menu-items { position: absolute; right: 0; top: calc(100% + 4px); z-index: 1200; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 6px; display: flex; flex-direction: column; gap: 4px; min-width: 230px; box-shadow: 0 8px 24px rgb(0 0 0 / .25); }
+.menu-items button { text-align: left; background: none; border: 0; padding: 10px; border-radius: 6px; font-weight: 600; }
+.menu-items button:hover { background: var(--bg); }
+.menu-items small { display: block; font-weight: 400; color: var(--muted); }
+
+.layout { flex: 1; min-height: 0; display: grid; grid-template-rows: 52% 48%; }
+@media (min-width: 900px) { .layout { grid-template-rows: 1fr; grid-template-columns: 1fr 410px; } }
+#map { min-height: 0; background: var(--line); z-index: 0; }
+.side { min-height: 0; overflow-y: auto; padding-block: 12px calc(env(safe-area-inset-bottom, 0px) + 24px);
+  padding-left: max(12px, env(safe-area-inset-left, 0px)); padding-right: max(12px, env(safe-area-inset-right, 0px));
+  display: flex; flex-direction: column; gap: 12px; border-top: 1px solid var(--line); }
+@media (min-width: 900px) { .side { border-top: 0; border-left: 1px solid var(--line); } }
+
+.side > * { flex: none; }
+.summary { font-size: .9rem; color: var(--muted); }
+.summary b { color: var(--ink); }
+.status { font-size: .88rem; color: var(--muted); min-height: 1.2em; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.card h2 { margin: 0; font-size: 1.02rem; overflow-wrap: anywhere; }
+.card p { margin: 0; color: var(--muted); font-size: .9rem; }
+.card ol { margin: 0; padding-left: 20px; color: var(--muted); font-size: .92rem; display: flex; flex-direction: column; gap: 6px; }
+.card ol b { color: var(--ink); }
+.viewer video, .viewer img { width: 100%; max-height: 46vh; object-fit: contain; background: #000; border-radius: 8px; display: block; }
+.facts { font-size: .88rem; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.facts b { color: var(--ink); }
+.row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.fix { border-top: 1px solid var(--line); padding-top: 10px; display: flex; flex-direction: column; gap: 8px; font-size: .88rem; }
+.fix label { font-weight: 600; }
+.fix input { width: 110px; min-height: 40px; padding: 6px 8px; border-radius: 8px; border: 1.5px solid var(--line); background: var(--bg); }
+
+.list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.day { font-size: .78rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 6px 0 0; }
+.entry { width: 100%; text-align: left; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; display: grid; grid-template-columns: 40px 1fr; gap: 2px 10px; align-items: center; }
+.entry[aria-current="true"] { border-color: var(--blaze); box-shadow: 0 0 0 1px var(--blaze); }
+.badge { grid-row: span 2; width: 40px; height: 40px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font: 700 .85rem var(--mono); background: var(--bg); overflow: hidden; }
+.badge.mark { background: var(--blaze); color: var(--blaze-ink); border-radius: 50%; }
+.badge img { width: 100%; height: 100%; object-fit: cover; }
+.entry-title { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.entry-title time { font: 700 .95rem var(--mono); font-variant-numeric: tabular-nums; margin-right: 6px; }
+.entry-sub { font-size: .84rem; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+.entry-sub .clip { color: var(--blaze); font-weight: 700; }
+.entry-sub .warn { color: var(--bad); font-weight: 600; }
+
+/* Map pins */
+.pin { display: flex; align-items: center; justify-content: center; font: 700 12px var(--mono); border: 2px solid #fff; box-shadow: 0 1px 5px rgb(0 0 0 / .5); }
+.pin-mark { background: #e8590c; color: #fff; border-radius: 50%; }
+.pin-video { background: #13201a; color: #fff; border-radius: 8px; font-size: 14px; }
+.pin-photo { background: #13201a; border-radius: 8px; overflow: hidden; }
+.pin-photo img { width: 100%; height: 100%; object-fit: cover; }
+.pin.sel { outline: 3px solid #e8590c; outline-offset: 1px; }
+.pin-car { background: #e8590c; border-radius: 50%; border: 3px solid #fff; box-shadow: 0 0 0 3px rgb(232 89 12 / .35), 0 1px 6px rgb(0 0 0 / .6); }
+
+/* Clean full-screen playback for screen recording */
+body.clean .bar, body.clean .side, body.clean .leaflet-control-container { display: none; }
+body.clean .layout { grid-template-rows: 1fr; grid-template-columns: 1fr; }
+body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
+</style>
+</head>
+<body>
+<header class="bar">
+  <h1><a href="index.html" aria-label="Back to marker">←</a>Trip Map</h1>
+  <button class="btn solid" type="button" id="addBtn">Add photos &amp; videos</button>
+  <button class="btn" type="button" id="gpxBtn">Open GPX</button>
+  <button class="btn" type="button" id="playBtn">Play route</button>
+  <details class="menu" id="menu">
+    <summary class="btn">Export</summary>
+    <div class="menu-items">
+      <button type="button" id="expSheet">Clip sheet (CSV)<small>Each mark with its clip file and time into the clip</small></button>
+      <button type="button" id="expKml">KML<small>Route and pins for Google Earth</small></button>
+      <button type="button" id="expGpx">GPX<small>Route and pins for map and video tools</small></button>
+    </div>
+  </details>
+  <input type="file" id="mediaInput" accept="image/*,video/*,.mp4,.mov,.m4v,.jpg,.jpeg,.heic" multiple hidden>
+  <input type="file" id="gpxInput" accept=".gpx,application/gpx+xml,text/xml,application/xml" hidden>
+</header>
+
+<div class="layout">
+  <div id="map"></div>
+  <aside class="side">
+    <div class="summary" id="summary"></div>
+    <div class="status" id="status" role="status"></div>
+    <div id="viewer"></div>
+    <div id="list"></div>
+  </aside>
+</div>
+
+<script src="vendor/leaflet.js"></script>
+<script src="vendor/exifr.js"></script>
+<script src="shared.js"></script>
+<script>
+(function () {
+  'use strict';
+  var NEAR_MARK_MS = 10 * 60 * 1000;   // media with no GPS and no route point snaps to a mark this close in time
+  var LEAD_IN = 3;                     // seconds of video played before a mark's moment
+  var $ = function (id) { return document.getElementById(id); };
+  var fmtTime = TM.fmtTime, fmtLocal = TM.fmtLocal, fmtOffset = TM.fmtOffset;
+
+  var marks = [], track = [], source = 'phone';
+  var media = [];          // { id, file, url, thumb, kind, name, t0, tSrc, shift, t, dur, own, lat, lon, locSrc }
+  var shifts = TM.load('tm.shifts', {});
+  var sel = null;          // { type: 'mark' | 'media', id }
+  var needFit = true;
+
+  function h(tag, props, kids) {
+    var el = document.createElement(tag);
+    for (var k in props || {}) {
+      if (k === 'text') el.textContent = props[k];
+      else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), props[k]);
+      else el.setAttribute(k, props[k]);
+    }
+    (kids || []).forEach(function (c) { if (c) el.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
+    return el;
+  }
+  function say(text) { $('status').textContent = text || ''; }
+
+  function loadData() {
+    var imp = TM.load('tm.import', null);
+    if (imp && (imp.marks.length || imp.track.length)) { marks = imp.marks; track = imp.track; source = 'import'; }
+    else { marks = TM.load('tm.marks', []); track = TM.load('tm.track', []); source = 'phone'; }
+    marks.sort(function (a, b) { return a.t - b.t; });
+  }
+
+  /* ---------- Reading capture time and location from files ---------- */
+  function str(dv, at, len) { var s = ''; for (var i = 0; i < len && at + i < dv.byteLength; i++) s += String.fromCharCode(dv.getUint8(at + i)); return s; }
+  function boxes(dv, s, e) {
+    var list = [];
+    while (s + 8 <= e) {
+      var size = dv.getUint32(s), hl = 8;
+      if (size === 1) { if (s + 16 > e) break; size = Number(dv.getBigUint64(s + 8)); hl = 16; } else if (size === 0) size = e - s;
+      if (size < hl || s + size > e) break;
+      list.push({ type: str(dv, s + 4, 4), num: dv.getUint32(s + 4), s: s + hl, e: s + size });
+      s += size;
+    }
+    return list;
+  }
+  function find(list, type) { for (var i = 0; i < list.length; i++) if (list[i].type === type) return list[i]; return null; }
+  function iso6709(text) {
+    var m = /([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)/.exec(text);
+    if (!m) return null;
+    var lat = parseFloat(m[1]), lon = parseFloat(m[2]);
+    return (isNaN(lat) || isNaN(lon) || (lat === 0 && lon === 0) || Math.abs(lat) > 90 || Math.abs(lon) > 180) ? null : { lat: lat, lon: lon };
+  }
+  // Pulls creation time, duration and (when the camera wrote one) GPS position out of an MP4 / MOV header.
+  async function parseMp4(file) {
+    var pos = 0, moov = null;
+    while (pos + 8 <= file.size) {
+      var hd = new DataView(await file.slice(pos, pos + 16).arrayBuffer());
+      if (hd.byteLength < 8) break;
+      var size = hd.getUint32(0), type = str(hd, 4, 4), hl = 8;
+      if (size === 1 && hd.byteLength >= 16) { size = Number(hd.getBigUint64(8)); hl = 16; } else if (size === 0) size = file.size - pos;
+      if (size < hl) break;
+      if (type === 'moov') { moov = { s: pos + hl, e: Math.min(pos + size, file.size) }; break; }
+      pos += size;
+    }
+    var out = {};
+    if (!moov || moov.e - moov.s > 96e6) return out;
+    var dv = new DataView(await file.slice(moov.s, moov.e).arrayBuffer());
+    var top = boxes(dv, 0, dv.byteLength);
+    var mvhd = find(top, 'mvhd');
+    if (mvhd) {
+      var v1 = dv.getUint8(mvhd.s) === 1, p = mvhd.s + 4;
+      var created = v1 ? Number(dv.getBigUint64(p)) : dv.getUint32(p);
+      var scale = dv.getUint32(p + (v1 ? 16 : 8));
+      var dur = v1 ? Number(dv.getBigUint64(p + 20)) : dv.getUint32(p + 12);
+      if (created > 0) out.created = (created - 2082844800) * 1000;   // header counts seconds from 1904
+      if (scale > 0 && dur > 0) out.dur = dur / scale;
+    }
+    var udta = find(top, 'udta'), udtaKids = udta ? boxes(dv, udta.s, udta.e) : [];
+    var xyz = find(udtaKids, '\u00a9xyz'), loci = find(udtaKids, 'loci');
+    if (xyz) out.gps = iso6709(str(dv, xyz.s, xyz.e - xyz.s));
+    if (loci && !out.gps) {                                   // 3GPP location box: fixed-point longitude then latitude after a name string
+      var lp = loci.s + 6;
+      while (lp < loci.e && dv.getUint8(lp) !== 0) lp++;
+      lp += 2;
+      if (lp + 8 <= loci.e) {
+        var lon = dv.getInt32(lp) / 65536, lat = dv.getInt32(lp + 4) / 65536;
+        if (!(lat === 0 && lon === 0) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) out.gps = { lat: lat, lon: lon };
+      }
+    }
+    var meta = find(top, 'meta') || find(udtaKids, 'meta');
+    if (meta) {
+      var kids = boxes(dv, meta.s, meta.e);
+      if (!find(kids, 'keys')) kids = boxes(dv, meta.s + 4, meta.e);
+      var keys = find(kids, 'keys'), ilst = find(kids, 'ilst');
+      if (keys && ilst) {
+        var names = [], count = dv.getUint32(keys.s + 4), q = keys.s + 8;
+        for (var i = 0; i < count && q + 8 <= keys.e; i++) { var ks = dv.getUint32(q); if (ks < 8) break; names.push(str(dv, q + 8, ks - 8)); q += ks; }
+        boxes(dv, ilst.s, ilst.e).forEach(function (item) {
+          var name = names[item.num - 1], data = find(boxes(dv, item.s, item.e), 'data');
+          if (!name || !data) return;
+          var value = str(dv, data.s + 8, data.e - data.s - 8);
+          if (name === 'com.apple.quicktime.location.ISO6709') out.gps = iso6709(value) || out.gps;
+          if (name === 'com.apple.quicktime.creationdate') {
+            var t = Date.parse(value.replace(/([+-]\d\d)(\d\d)$/, '$1:$2'));
+            if (!isNaN(t)) out.exact = t;
+          }
+        });
+      }
+    }
+    return out;
+  }
+  // Some cameras write local clock time into a field that is meant to be UTC.
+  function asLocal(ms) { var d = new Date(ms); return new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()).getTime(); }
+  var LOCAL_CLOCK_NAMES = /^(GH|GX|GL|GS|GP|GOPR|GOPRO)\d/i;   // GoPro file names
+
+  function videoDuration(url) {
+    return new Promise(function (resolve) {
+      var v = document.createElement('video'), done = function (d) { v.removeAttribute('src'); resolve(d); };
+      v.preload = 'metadata'; v.muted = true;
+      v.onloadedmetadata = function () { done(isFinite(v.duration) ? v.duration : 0); };
+      v.onerror = function () { done(0); };
+      setTimeout(function () { done(0); }, 8000);
+      v.src = url;
+    });
+  }
+  async function photoThumb(file) {
+    try {
+      var bmp = await createImageBitmap(file, { resizeWidth: 120, resizeQuality: 'medium' });
+      var c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height;
+      c.getContext('2d').drawImage(bmp, 0, 0);
+      return await new Promise(function (r) { c.toBlob(function (b) { r(b ? URL.createObjectURL(b) : null); }, 'image/jpeg', 0.7); });
+    } catch (e) { return null; }
+  }
+  function groupKey(name) { var m = /^[^\d]*/.exec(name)[0]; return (m || '?') + '|' + (name.split('.').pop() || '').toLowerCase(); }
+
+  async function readFile(file) {
+    var isVideo = /^video\//.test(file.type) || /\.(mp4|mov|m4v|lrv|360)$/i.test(file.name);
+    var isPhoto = /^image\//.test(file.type) || /\.(jpe?g|png|heic|heif|webp)$/i.test(file.name);
+    if (!isVideo && !isPhoto) return null;
+    var m = { id: 'f' + Math.random().toString(36).slice(2, 9), file: file, name: file.name, kind: isVideo ? 'video' : 'photo',
+      url: URL.createObjectURL(file), thumb: null, dur: 0, own: null, shift: shifts[file.name] || 0 };
+    if (isVideo) {
+      var info = {};
+      try { info = await parseMp4(file); } catch (e) {}
+      m.dur = info.dur || await videoDuration(m.url);
+      m.own = info.gps || null;
+      if (info.exact) { m.t0 = info.exact; m.tSrc = 'the time the camera saved in the file'; }
+      else if (info.created) {
+        var local = LOCAL_CLOCK_NAMES.test(file.name);
+        m.t0 = local ? asLocal(info.created) : info.created;
+        m.tSrc = local ? 'the camera clock saved in the file' : 'the time saved in the file';
+      } else { m.t0 = file.lastModified - m.dur * 1000; m.tSrc = 'the file date (less exact)'; }
+    } else {
+      var ex = null;
+      try { ex = await exifr.parse(file, { gps: true, exif: true, ifd0: true }); } catch (e) {}
+      var when = ex && (ex.DateTimeOriginal || ex.CreateDate);
+      if (when instanceof Date && !isNaN(when)) { m.t0 = when.getTime(); m.tSrc = 'the time the camera saved in the photo'; }
+      else { m.t0 = file.lastModified; m.tSrc = 'the file date (less exact)'; }
+      if (ex && typeof ex.latitude === 'number' && typeof ex.longitude === 'number' && !(ex.latitude === 0 && ex.longitude === 0)) m.own = { lat: ex.latitude, lon: ex.longitude };
+      m.thumb = await photoThumb(file);
+    }
+    return m;
+  }
+  async function addFiles(files) {
+    files = Array.prototype.slice.call(files);
+    var added = 0, skipped = 0;
+    for (var i = 0; i < files.length; i++) {
+      say('Reading ' + (i + 1) + ' of ' + files.length + ': ' + files[i].name);
+      if (media.some(function (x) { return x.name === files[i].name && x.file.size === files[i].size; })) { skipped++; continue; }
+      var m = await readFile(files[i]);
+      if (m) { media.push(m); added++; } else skipped++;
+    }
+    place(); needFit = true; render();
+    var lost = media.filter(function (x) { return x.lat == null; }).length;
+    say('Added ' + added + (skipped ? ', skipped ' + skipped : '') + '.' + (lost ? ' ' + lost + ' could not be placed on the map yet — open one to see why.' : ''));
+  }
+
+  /* ---------- Placing media on the map and linking marks to clips ---------- */
+  function place() {
+    var pinned = marks.filter(function (k) { return k.gps === 'ok'; });
+    media.forEach(function (m) {
+      m.t = m.t0 + m.shift * 1000;
+      m.lat = m.lon = null; m.locSrc = null;
+      if (m.own) { m.lat = m.own.lat; m.lon = m.own.lon; m.locSrc = 'own'; return; }
+      var p = TM.locate(track, m.t);
+      if (p) { m.lat = p.lat; m.lon = p.lon; m.locSrc = 'track'; return; }
+      var best = null, bestGap = NEAR_MARK_MS, end = m.t + m.dur * 1000;
+      pinned.forEach(function (k) {
+        var gap = k.t < m.t ? m.t - k.t : k.t > end ? k.t - end : 0;   // 0 when the mark is inside the clip
+        if (gap < bestGap || (gap === 0 && !best)) { best = k; bestGap = gap; }
+      });
+      if (best) { m.lat = best.lat; m.lon = best.lon; m.locSrc = 'mark'; m.nearMark = best.n; }
+    });
+    media.sort(function (a, b) { return a.t - b.t; });
+    marks.forEach(function (k) {
+      k.clip = null;
+      for (var i = 0; i < media.length; i++) {
+        var v = media[i];
+        if (v.kind === 'video' && v.dur > 0 && k.t >= v.t && k.t <= v.t + v.dur * 1000) { k.clip = { id: v.id, off: (k.t - v.t) / 1000 }; break; }
+      }
+    });
+  }
+  function byId(id) { for (var i = 0; i < media.length; i++) if (media[i].id === id) return media[i]; return null; }
+  function marksIn(v) { return marks.filter(function (k) { return k.clip && k.clip.id === v.id; }); }
+
+  /* ---------- Map ---------- */
+  var map = L.map('map', { zoomControl: true, worldCopyJump: true }).setView([39.5, -98.35], 4);
+  var layers = {
+    'Topo': L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', { maxZoom: 17, attribution: 'Map: © OpenTopoMap (CC-BY-SA), data © OpenStreetMap contributors' }),
+    'Street': L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap contributors' }),
+    'Satellite': L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, attribution: 'Imagery © Esri and its data providers' })
+  };
+  var savedLayer = TM.load('tm.layer', 'Topo');
+  (layers[savedLayer] || layers.Topo).addTo(map);
+  L.control.layers(layers, null, { position: 'topright' }).addTo(map);
+  map.on('baselayerchange', function (e) { TM.save('tm.layer', e.name); });
+  var routeLayer = L.layerGroup().addTo(map), pinLayer = L.layerGroup().addTo(map);
+
+  function pin(cls, size, content, isSel) {
+    var el = h('div', { class: 'pin ' + cls + (isSel ? ' sel' : ''), style: 'width:' + size + 'px;height:' + size + 'px' }, [content]);
+    return L.divIcon({ html: el, className: '', iconSize: [size, size], iconAnchor: [size / 2, size / 2] });
+  }
+  function isSel(type, id) { return !!sel && sel.type === type && sel.id === id; }
+  function renderMap() {
+    routeLayer.clearLayers(); pinLayer.clearLayers();
+    var pts = [];
+    TM.segments(track).forEach(function (seg) {
+      var line = seg.map(function (p) { return [p[1], p[2]]; });
+      L.polyline(line, { color: '#fff', weight: 7, opacity: .9 }).addTo(routeLayer);
+      L.polyline(line, { color: '#e8590c', weight: 4 }).addTo(routeLayer);
+      pts = pts.concat(line);
+    });
+    media.forEach(function (m) {
+      if (m.lat == null) return;
+      var s = isSel('media', m.id);
+      var icon = m.kind === 'video' ? pin('pin-video', 34, '▶', s) : pin('pin-photo', 44, m.thumb ? h('img', { src: m.thumb, alt: '' }) : '◻', s);
+      L.marker([m.lat, m.lon], { icon: icon, title: m.name, zIndexOffset: s ? 900 : 0 }).on('click', function () { select('media', m.id, false); }).addTo(pinLayer);
+      pts.push([m.lat, m.lon]);
+    });
+    marks.forEach(function (k) {
+      if (k.gps !== 'ok') return;
+      var s = isSel('mark', k.id);
+      L.marker([k.lat, k.lon], { icon: pin('pin-mark', 28, String(k.n), s), title: '#' + k.n + ' ' + (k.tag || ''), zIndexOffset: s ? 1000 : 500 })
+        .on('click', function () { select('mark', k.id, false); }).addTo(pinLayer);
+      pts.push([k.lat, k.lon]);
+    });
+    if (needFit && pts.length) { map.fitBounds(L.latLngBounds(pts).pad(0.15), { maxZoom: 16 }); needFit = false; }
+  }
+
+  /* ---------- Viewer ---------- */
+  function select(type, id, fly) {
+    sel = { type: type, id: id };
+    render();
+    var it = type === 'mark' ? marks.filter(function (k) { return k.id === id; })[0] : byId(id);
+    if (fly && it && it.lat != null && (type !== 'mark' || it.gps === 'ok')) map.setView([it.lat, it.lon], Math.max(map.getZoom(), 14));
+    $('viewer').scrollIntoView({ block: 'nearest' });
+  }
+  function player(v, startAt) {
+    var el = h('video', { controls: '', playsinline: '', preload: 'metadata' });
+    el.src = v.url;
+    if (startAt > 0) el.addEventListener('loadedmetadata', function () { el.currentTime = startAt; }, { once: true });
+    el.addEventListener('error', function () { el.replaceWith(h('p', { text: 'This browser cannot play ' + v.name + '. The times and map position still work; open the file in your video player and go to the time shown.' })); });
+    return el;
+  }
+  function voicePlayer(k) {
+    var a = h('audio', { controls: '', preload: 'metadata', style: 'width:100%' });
+    TM.audioGet(k.id).then(function (blob) { if (blob) a.src = URL.createObjectURL(blob); else a.replaceWith(h('p', { text: 'The voice note audio is on the phone that made this mark.' })); });
+    return a;
+  }
+  function whereText(m) {
+    if (m.locSrc === 'own') return 'Placed by GPS saved in the file.';
+    if (m.locSrc === 'track') return 'Placed on your recorded route by its time.';
+    if (m.locSrc === 'mark') return 'Placed at mark #' + m.nearMark + ', the closest mark in time.';
+    return 'Not on the map: the file has no GPS, and no route point or mark is within 10 minutes of its time. If the time looks wrong, correct it below.';
+  }
+  function fixControls(m) {
+    var input = h('input', { id: 'shift-' + m.id, type: 'number', step: '1', inputmode: 'numeric' });
+    input.value = m.shift;
+    function setShift(sec, all) {
+      var key = groupKey(m.name);
+      media.forEach(function (x) { if (x === m || (all && groupKey(x.name) === key)) { x.shift = sec; shifts[x.name] = sec; } });
+      TM.save('tm.shifts', shifts); place(); render();
+    }
+    input.addEventListener('change', function () { setShift(Number(input.value) || 0, false); });
+    var same = media.filter(function (x) { return groupKey(x.name) === groupKey(m.name); }).length;
+    return h('div', { class: 'fix' }, [
+      h('label', { for: 'shift-' + m.id, text: 'Time correction (seconds)' }),
+      h('div', { class: 'row' }, [
+        input,
+        h('button', { class: 'btn', type: 'button', text: '−1 h', onclick: function () { setShift(m.shift - 3600, false); } }),
+        h('button', { class: 'btn', type: 'button', text: '+1 h', onclick: function () { setShift(m.shift + 3600, false); } }),
+        same > 1 ? h('button', { class: 'btn', type: 'button', text: 'Apply to all ' + same + ' similar files', onclick: function () { setShift(m.shift, true); } }) : null
+      ]),
+      h('span', { text: 'Use this when the camera clock was wrong or set to another time zone. Similar files are ones named like this one.' })
+    ]);
+  }
+  function renderViewer() {
+    var box = $('viewer'); box.textContent = '';
+    if (!sel) return;
+    if (sel.type === 'mark') {
+      var k = marks.filter(function (x) { return x.id === sel.id; })[0];
+      if (!k) return;
+      var clip = k.clip && byId(k.clip.id);
+      box.appendChild(h('div', { class: 'card viewer' }, [
+        h('h2', { text: 'Mark #' + k.n + (k.tag ? ' · ' + k.tag : '') }),
+        clip ? player(clip, Math.max(0, k.clip.off - LEAD_IN)) : null,
+        k.audio ? voicePlayer(k) : null,
+        h('div', { class: 'facts' }, [
+          h('b', { text: fmtLocal(k.t) }), k.note ? ' · ' + k.note : '',
+          h('br'), k.gps === 'ok' ? k.lat.toFixed(5) + ', ' + k.lon.toFixed(5) : 'No location saved with this mark',
+          h('br'), clip ? h('b', { text: 'At ' + fmtOffset(k.clip.off) + ' in ' + clip.name }) : 'No loaded clip covers this moment.',
+          clip ? ' (playing from ' + LEAD_IN + ' seconds before)' : ''
+        ])
+      ]));
+      return;
+    }
+    var m = byId(sel.id);
+    if (!m) return;
+    var vid = m.kind === 'video' ? player(m, 0) : null, inside = m.kind === 'video' ? marksIn(m) : [];
+    box.appendChild(h('div', { class: 'card viewer' }, [
+      h('h2', { text: m.name }),
+      vid || h('img', { src: m.url, alt: m.name }),
+      inside.length ? h('div', { class: 'row' }, inside.map(function (k) {
+        return h('button', { class: 'btn', type: 'button', text: '#' + k.n + ' at ' + fmtOffset(k.clip.off), onclick: function () { vid.currentTime = Math.max(0, k.clip.off - LEAD_IN); vid.play().catch(function () {}); } });
+      })) : null,
+      h('div', { class: 'facts' }, [
+        h('b', { text: fmtLocal(m.t) }), m.kind === 'video' && m.dur ? ' · ' + fmtOffset(m.dur) + ' long' : '',
+        h('br'), 'Time from ' + m.tSrc + (m.shift ? ', corrected by ' + m.shift + ' s' : '') + '.',
+        h('br'), whereText(m)
+      ]),
+      fixControls(m),
+      h('div', { class: 'row' }, [h('button', { class: 'btn', type: 'button', text: 'Remove from map', onclick: function () {
+        URL.revokeObjectURL(m.url); media = media.filter(function (x) { return x !== m; }); sel = null; place(); render();
+      } })])
+    ]));
+  }
+
+  /* ---------- Timeline ---------- */
+  function entry(type, it) {
+    var badge, title, sub = h('div', { class: 'entry-sub' });
+    if (type === 'mark') {
+      badge = h('span', { class: 'badge mark', text: String(it.n) });
+      title = h('div', { class: 'entry-title' }, [h('time', { text: fmtTime(it.t) }), it.tag || 'Mark', it.note ? ' — ' + it.note : '']);
+      var clip = it.clip && byId(it.clip.id);
+      if (clip) sub.appendChild(h('span', { class: 'clip', text: '▶ ' + fmtOffset(it.clip.off) + ' in ' + clip.name }));
+      else sub.textContent = it.gps === 'ok' ? it.lat.toFixed(5) + ', ' + it.lon.toFixed(5) : 'Time only';
+    } else {
+      badge = h('span', { class: 'badge' }, [it.thumb ? h('img', { src: it.thumb, alt: '' }) : (it.kind === 'video' ? '▶' : '◻')]);
+      title = h('div', { class: 'entry-title' }, [h('time', { text: fmtTime(it.t) }), it.name]);
+      var n = it.kind === 'video' ? marksIn(it).length : 0;
+      sub.appendChild(document.createTextNode((it.kind === 'video' ? 'Clip' + (it.dur ? ' · ' + fmtOffset(it.dur) : '') + (n ? ' · ' + n + (n === 1 ? ' mark' : ' marks') + ' inside' : '') : 'Photo')));
+      if (it.lat == null) { sub.appendChild(document.createTextNode(' · ')); sub.appendChild(h('span', { class: 'warn', text: 'not on map' })); }
+    }
+    return h('li', {}, [h('button', { class: 'entry', type: 'button', 'aria-current': String(isSel(type, it.id)), onclick: function () { select(type, it.id, true); } }, [badge, title, sub])]);
+  }
+  function renderList() {
+    var wrap = $('list'); wrap.textContent = '';
+    var all = marks.map(function (k) { return { type: 'mark', it: k }; }).concat(media.map(function (m) { return { type: 'media', it: m }; }));
+    all.sort(function (a, b) { return a.it.t - b.it.t; });
+    var nPhoto = media.filter(function (m) { return m.kind === 'photo'; }).length, nClip = media.length - nPhoto;
+    var sm = $('summary'); sm.textContent = '';
+    if (all.length || track.length) {
+      sm.appendChild(h('b', { text: marks.length + (marks.length === 1 ? ' mark' : ' marks') }));
+      sm.appendChild(document.createTextNode(' · ' + (track.length ? TM.fmtLength(TM.trackLength(track)) + ' of route' : 'no route') + ' · ' + nPhoto + (nPhoto === 1 ? ' photo' : ' photos') + ' · ' + nClip + (nClip === 1 ? ' clip' : ' clips') +
+        (source === 'import' ? ' · from an opened GPX file ' : '')));
+      if (source === 'import') sm.appendChild(h('button', { class: 'btn', type: 'button', text: 'Close GPX', onclick: function () { try { localStorage.removeItem('tm.import'); } catch (e) {} loadData(); sel = null; needFit = true; place(); render(); } }));
+    }
+    if (!all.length) {
+      wrap.appendChild(h('div', { class: 'card' }, [
+        h('h2', { text: track.length ? 'Route loaded. Add your photos and clips.' : 'Nothing on the map yet' }),
+        h('ol', {}, [
+          h('li', {}, [h('b', { text: 'On the trail: ' }), 'tap Start route in the marker, and tap MARK when something happens.']),
+          h('li', {}, [h('b', { text: 'Back home: ' }), 'on this phone your marks and route appear here by themselves. On a computer, export the GPX from the phone and choose Open GPX.']),
+          h('li', {}, [h('b', { text: 'Add photos & videos: ' }), 'each one is placed by its own GPS, or by where your route was at the moment it was shot. Marks made during a clip jump straight to that moment.'])
+        ]),
+        h('p', { text: 'Your files stay on this device. Nothing is uploaded.' })
+      ]));
+      return;
+    }
+    var day = null, list = null;
+    all.forEach(function (x) {
+      var d = new Date(x.it.t).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+      if (d !== day) { day = d; wrap.appendChild(h('h2', { class: 'day', text: d })); list = h('ul', { class: 'list' }); wrap.appendChild(list); }
+      list.appendChild(entry(x.type, x.it));
+    });
+  }
+  function render() {
+    var focusId = document.activeElement && document.activeElement.id;
+    renderMap(); renderViewer(); renderList();
+    $('playBtn').disabled = track.length < 2;
+    if (focusId && $(focusId)) $(focusId).focus();
+  }
+
+  /* ---------- Route playback (clean full-screen view to screen-record for a video) ---------- */
+  var playing = null;
+  function stopPlay() {
+    if (!playing) return;
+    cancelAnimationFrame(playing.raf); clearTimeout(playing.timer);
+    playing.layer.remove(); playing = null;
+    document.body.classList.remove('clean');
+    routeLayer.addTo(map); pinLayer.addTo(map);
+    setTimeout(function () { map.invalidateSize(); }, 50);
+  }
+  function startPlay() {
+    if (track.length < 2 || playing) return;
+    var pts = track.map(function (p) { return [p[1], p[2]]; }), cum = [0];
+    for (var i = 1; i < pts.length; i++) cum.push(cum[i - 1] + TM.dist(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]));
+    var total = cum[cum.length - 1] || 1, DURATION = 20000;
+    var layer = L.layerGroup().addTo(map);
+    var halo = L.polyline([], { color: '#fff', weight: 8, opacity: .9 }).addTo(layer);
+    var line = L.polyline([], { color: '#e8590c', weight: 5 }).addTo(layer);
+    var car = L.marker(pts[0], { icon: L.divIcon({ html: '<div class="pin-car" style="width:18px;height:18px"></div>', className: '', iconSize: [18, 18], iconAnchor: [9, 9] }), interactive: false }).addTo(layer);
+    var shown = {};
+    playing = { layer: layer, raf: 0, timer: 0 };
+    document.body.classList.add('clean');
+    routeLayer.remove(); pinLayer.remove();
+    map.invalidateSize();
+    map.fitBounds(L.latLngBounds(pts).pad(0.12), { animate: false });
+    var start = null, idx = 0;
+    function frame(now) {
+      if (!playing) return;
+      if (start == null) start = now + 1500;                 // short hold on the empty map first
+      var f = Math.min(1, Math.max(0, (now - start) / DURATION)), d = f * total;
+      while (idx < pts.length - 2 && cum[idx + 1] < d) idx++;
+      var span = cum[idx + 1] - cum[idx] || 1, g = Math.min(1, Math.max(0, (d - cum[idx]) / span));
+      var here = [pts[idx][0] + (pts[idx + 1][0] - pts[idx][0]) * g, pts[idx][1] + (pts[idx + 1][1] - pts[idx][1]) * g];
+      var path = pts.slice(0, idx + 1).concat([here]);
+      halo.setLatLngs(path); line.setLatLngs(path); car.setLatLng(here);
+      var tNow = track[idx][0] + (track[idx + 1][0] - track[idx][0]) * g;
+      marks.forEach(function (k) {                            // marks pop in as the route reaches them
+        if (k.gps === 'ok' && !shown[k.id] && k.t <= tNow) { shown[k.id] = 1; L.marker([k.lat, k.lon], { icon: pin('pin-mark', 28, String(k.n), false), interactive: false }).addTo(layer); }
+      });
+      if (f < 1) playing.raf = requestAnimationFrame(frame);
+      else playing.timer = setTimeout(stopPlay, 4000);
+    }
+    playing.raf = requestAnimationFrame(frame);
+  }
+  $('playBtn').addEventListener('click', function () {
+    say('Playing the route full screen. Start your screen recorder first if you want it for a video. Tap the map or press Esc to stop.');
+    startPlay();
+  });
+  $('map').addEventListener('click', function () { if (playing) stopPlay(); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') stopPlay(); });
+
+  /* ---------- Opening files ---------- */
+  $('addBtn').addEventListener('click', function () { $('mediaInput').click(); });
+  $('mediaInput').addEventListener('change', function () { addFiles(this.files); this.value = ''; });
+  $('gpxBtn').addEventListener('click', function () { $('gpxInput').click(); });
+  function openGpx(file) {
+    return file.text().then(function (text) {
+      var data = TM.parseGpx(text);
+      if (!data.marks.length && !data.track.length) { say('That GPX has no timed points or pins in it.'); return; }
+      var kept = TM.save('tm.import', data);
+      marks = data.marks; track = data.track; source = 'import'; sel = null; needFit = true;
+      place(); render();
+      say('Opened ' + file.name + ': ' + marks.length + ' marks, ' + track.length + ' route points.' + (kept ? '' : ' It is too large to remember, so open it again next time.'));
+    }).catch(function () { say(file.name + ' is not a GPX file this page can read.'); });
+  }
+  $('gpxInput').addEventListener('change', function () { if (this.files[0]) openGpx(this.files[0]); this.value = ''; });
+  var dragDepth = 0;
+  document.addEventListener('dragenter', function (e) { e.preventDefault(); dragDepth++; document.body.classList.add('drag'); });
+  document.addEventListener('dragleave', function () { if (--dragDepth <= 0) { dragDepth = 0; document.body.classList.remove('drag'); } });
+  document.addEventListener('dragover', function (e) { e.preventDefault(); });
+  document.addEventListener('drop', function (e) {
+    e.preventDefault(); dragDepth = 0; document.body.classList.remove('drag');
+    var files = Array.prototype.slice.call(e.dataTransfer.files), gpx = files.filter(function (f) { return /\.gpx$/i.test(f.name); })[0];
+    var rest = files.filter(function (f) { return !/\.gpx$/i.test(f.name); });
+    (gpx ? openGpx(gpx) : Promise.resolve()).then(function () { if (rest.length) addFiles(rest); });
+  });
+
+  /* ---------- Export ---------- */
+  function extras() {
+    return media.filter(function (m) { return m.lat != null; }).map(function (m) {
+      return { name: m.name, t: m.t, lat: m.lat, lon: m.lon, desc: (m.kind === 'video' ? 'Clip' : 'Photo') + ' · ' + fmtLocal(m.t) };
+    });
+  }
+  function clipSheet() {
+    var rows = [['mark', 'local_time', 'latitude', 'longitude', 'tag', 'note', 'clip_file', 'time_in_clip', 'seconds_in_clip']];
+    marks.forEach(function (k) {
+      var clip = k.clip && byId(k.clip.id), ok = k.gps === 'ok';
+      rows.push([k.n, fmtLocal(k.t), ok ? k.lat.toFixed(6) : '', ok ? k.lon.toFixed(6) : '', k.tag, k.note, clip ? clip.name : '', clip ? fmtOffset(k.clip.off) : '', clip ? Math.round(k.clip.off) : '']);
+    });
+    media.forEach(function (m) {
+      rows.push(['', fmtLocal(m.t), m.lat == null ? '' : m.lat.toFixed(6), m.lat == null ? '' : m.lon.toFixed(6), m.kind === 'video' ? 'Clip' : 'Photo', '', m.name, m.kind === 'video' ? '0:00' : '', m.kind === 'video' ? 0 : '']);
+    });
+    return TM.toCsvText(rows);
+  }
+  function exportAs(name, text, type) {
+    $('menu').open = false;
+    if (!marks.length && !track.length && !media.length) { say('Nothing to export yet.'); return; }
+    TM.sendFile(name, text, type).then(say);
+  }
+  $('expSheet').addEventListener('click', function () { exportAs('trip-clip-sheet-' + TM.stamp() + '.csv', clipSheet(), 'text/csv'); });
+  $('expKml').addEventListener('click', function () { exportAs('trip-' + TM.stamp() + '.kml', TM.toKml(marks, track, extras()), 'application/vnd.google-earth.kml+xml'); });
+  $('expGpx').addEventListener('click', function () { exportAs('trip-' + TM.stamp() + '.gpx', TM.toGpx(marks, track, extras()), 'application/gpx+xml'); });
+
+  loadData(); place(); render();
+  window.addEventListener('resize', function () { map.invalidateSize(); });
+  window.__tm = { parseMp4: parseMp4, media: function () { return media; }, marks: function () { return marks; } };   // for testing
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(function () {});
+})();
+</script>
+</body>
+</html>

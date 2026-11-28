@@ -1,0 +1,637 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Trail Marks</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Trail Marks">
+<meta name="theme-color" content="#eef1ec" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#101a16" media="(prefers-color-scheme: dark)">
+<style>
+/* Layout: one thumb-reach column. Live GPS readout on top, one huge mark button, then the log. */
+:root {
+  --bg: #eef1ec;
+  --surface: #ffffff;
+  --ink: #13201a;
+  --muted: #55665d;
+  --line: #cdd6cf;
+  --blaze: #d9480f;        /* trail-blaze orange: the mark button only */
+  --blaze-ink: #ffffff;
+  --good: #1f7a4d;
+  --warn: #a15c00;
+  --bad: #b3261e;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101a16;
+    --surface: #18251f;
+    --ink: #e9f0ea;
+    --muted: #98aaa0;
+    --line: #2c3d35;
+    --blaze: #f2641f;
+    --blaze-ink: #1a0d05;
+    --good: #5fd19a;
+    --warn: #f0b354;
+    --bad: #ff8a80;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 16px/1.4 var(--font);
+  padding-block: calc(env(safe-area-inset-top, 0px) + 12px) calc(env(safe-area-inset-bottom, 0px) + 32px);
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  -webkit-tap-highlight-color: transparent;
+}
+[hidden] { display: none !important; }
+main { max-width: 520px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; touch-action: manipulation; }
+:focus-visible { outline: 3px solid var(--blaze); outline-offset: 2px; }
+
+/* GPS readout */
+.gps { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.gps h1 { font-size: 1rem; margin: 0; letter-spacing: .04em; text-transform: uppercase; }
+.gps-state { font-size: .9rem; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+.gps-state[data-q="good"] { color: var(--good); } .gps-state[data-q="good"] .dot { background: var(--good); }
+.gps-state[data-q="fair"] { color: var(--warn); } .gps-state[data-q="fair"] .dot { background: var(--warn); }
+.gps-state[data-q="none"] { color: var(--bad); }  .gps-state[data-q="none"] .dot { background: var(--bad); }
+.coords { font: 600 1.15rem/1.2 var(--mono); font-variant-numeric: tabular-nums; }
+.coords small { display: block; font: 400 .85rem var(--font); color: var(--muted); margin-top: 2px; }
+
+/* Mark button */
+.mark-wrap { display: flex; justify-content: center; padding-block: 8px; }
+#mark {
+  width: min(64vw, 260px); aspect-ratio: 1; border-radius: 50%;
+  border: 0; background: var(--blaze); color: var(--blaze-ink);
+  font-size: 2.2rem; font-weight: 800; letter-spacing: .06em;
+  box-shadow: 0 6px 0 color-mix(in srgb, var(--blaze) 60%, #000), 0 14px 28px rgb(0 0 0 / .25);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  user-select: none; -webkit-user-select: none;
+}
+#mark small { font-size: .85rem; font-weight: 600; letter-spacing: .02em; opacity: .9; }
+#mark:active, #mark.hit { transform: translateY(5px); box-shadow: 0 1px 0 color-mix(in srgb, var(--blaze) 60%, #000), 0 4px 10px rgb(0 0 0 / .25); }
+@media (prefers-reduced-motion: no-preference) { #mark { transition: transform .06s, box-shadow .06s; } }
+
+/* Just-marked bar */
+.just { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.just strong { font-variant-numeric: tabular-nums; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip { min-height: 44px; padding: 0 14px; border-radius: 22px; border: 1.5px solid var(--line); background: transparent; font-weight: 600; }
+.chip[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+
+/* Toolbar + panels */
+.route { display: flex; align-items: center; gap: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+.route-text { flex: 1; min-width: 0; font-size: .9rem; color: var(--muted); }
+.route-text b { display: block; color: var(--ink); font-size: 1rem; font-variant-numeric: tabular-nums; }
+.route[data-on="true"] .route-text b { color: var(--good); }
+.route .btn { flex: 0 0 auto; }
+.voice { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+.voice .chip { margin-left: auto; }
+.recdot { width: 12px; height: 12px; border-radius: 50%; background: var(--bad); flex: none; }
+@media (prefers-reduced-motion: no-preference) { .recdot { animation: pulse 1s infinite; } @keyframes pulse { 50% { opacity: .3; } } }
+.heard { font-size: .95rem; color: var(--muted); overflow-wrap: anywhere; }
+.heard.has { color: var(--ink); }
+audio { width: 100%; }
+.tools { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+a.tool { display: flex; align-items: center; justify-content: center; text-decoration: none; color: var(--ink); }
+.tool { min-height: 48px; border-radius: 10px; border: 1.5px solid var(--line); background: var(--surface); font-weight: 600; font-size: .92rem; padding: 4px; }
+.tool[aria-expanded="true"] { border-color: var(--ink); }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+.panel h2 { margin: 0; font-size: 1.05rem; }
+.panel p { margin: 0; color: var(--muted); font-size: .92rem; }
+.field { display: flex; flex-direction: column; gap: 4px; font-size: .88rem; font-weight: 600; }
+.field input, .note-input { min-height: 46px; padding: 8px 10px; border-radius: 8px; border: 1.5px solid var(--line); background: var(--bg); width: 100%; min-width: 0; font-size: 1rem; font-weight: 400; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; }
+.btn { min-height: 46px; padding: 0 16px; border-radius: 8px; border: 1.5px solid var(--ink); background: transparent; font-weight: 600; flex: 1 1 auto; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; color: var(--ink); }
+.btn.solid { background: var(--ink); color: var(--bg); }
+.btn.danger { border-color: var(--bad); color: var(--bad); }
+.msg { font-size: .9rem; color: var(--muted); min-height: 1.3em; }
+
+/* Log */
+.day { font-size: .8rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 8px 0 0; }
+.log { display: flex; flex-direction: column; gap: 8px; list-style: none; margin: 0; padding: 0; }
+.item { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.item-head { width: 100%; text-align: left; background: none; border: 0; padding: 12px; display: grid; grid-template-columns: auto 1fr auto; gap: 4px 12px; align-items: baseline; }
+.num { font: 700 .9rem var(--mono); color: var(--muted); }
+.time { font: 700 1.2rem var(--mono); font-variant-numeric: tabular-nums; }
+.offset { font: 700 .95rem var(--mono); color: var(--blaze); font-variant-numeric: tabular-nums; }
+.meta { grid-column: 2 / -1; font-size: .88rem; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.meta b { color: var(--ink); }
+.item-body { border-top: 1px solid var(--line); padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+.empty { text-align: center; color: var(--muted); padding: 24px 8px; border: 1.5px dashed var(--line); border-radius: 12px; }
+.empty b { color: var(--ink); display: block; margin-bottom: 4px; }
+
+/* Slate: full-screen clock to film with the camera */
+#slate { position: fixed; inset: 0; z-index: 20; background: #000; color: #fff; border: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; text-align: center; }
+#slateTime { font: 800 clamp(3rem, 19vw, 9rem)/1 var(--mono); font-variant-numeric: tabular-nums; }
+#slateDate { font: 600 1.3rem var(--mono); }
+#slate small { opacity: .7; font-size: .95rem; }
+</style>
+</head>
+<body>
+<main>
+  <section class="gps" aria-live="polite">
+    <h1>Trail Marks</h1>
+    <div class="gps-state" id="gpsState" data-q="wait"><span class="dot"></span><span id="gpsText">Finding GPS…</span></div>
+    <div class="coords" id="coords" style="flex-basis:100%">—<small id="coordsSub">Allow location when asked. GPS works without cell signal.</small></div>
+  </section>
+
+  <div class="mark-wrap">
+    <button id="mark" type="button" aria-label="Mark this moment">MARK<small id="markSub">time + location</small></button>
+  </div>
+
+  <section class="just" id="just" hidden>
+    <div>Marked <strong id="justText"></strong> — tag it, or keep driving.</div>
+    <div class="voice" id="voiceBar" hidden><span class="recdot"></span><span id="voiceText"></span><button class="chip" type="button" id="voiceStop">Stop</button></div>
+    <div class="heard" id="voiceHeard" hidden></div>
+    <div class="chips" id="justChips"></div>
+  </section>
+
+  <section class="route" id="route" data-on="false">
+    <div class="route-text"><b id="routeState">Route recording is off</b><span id="routeSub">Records your path so photos and clips can be placed on the map.</span></div>
+    <button class="btn" type="button" id="routeBtn">Start route</button>
+  </section>
+
+  <section class="route" id="voiceRow" data-on="false">
+    <div class="route-text"><b id="voiceState"></b><span id="voiceSub"></span></div>
+    <button class="btn" type="button" id="voiceBtn"></button>
+  </section>
+
+  <nav class="tools">
+    <a class="tool" href="map.html">Trip map</a>
+    <button class="tool" type="button" data-panel="videoPanel" aria-expanded="false">Find in video</button>
+    <button class="tool" type="button" id="slateBtn">Sync slate</button>
+    <button class="tool" type="button" data-panel="exportPanel" aria-expanded="false">Export</button>
+  </nav>
+
+  <section class="panel" id="videoPanel" hidden>
+    <h2>Find marks in a video clip</h2>
+    <p>Enter when the clip started recording (your camera stamps this on the file). Each mark then shows how far into the clip it happened.</p>
+    <label class="field" for="clipStart">Clip started recording at
+      <input id="clipStart" type="datetime-local" step="1">
+    </label>
+    <label class="field" for="clipAdjust">Camera clock is ahead of phone by (seconds, negative if behind)
+      <input id="clipAdjust" type="number" inputmode="numeric" step="1" value="0">
+    </label>
+    <p>Not sure how far off the camera clock is? Tap <b>Sync slate</b> and film the phone for a second. Compare the time on screen with the camera's timestamp for that frame.</p>
+    <div class="row"><button class="btn" type="button" id="clipClear">Clear clip</button></div>
+  </section>
+
+  <section class="panel" id="exportPanel" hidden>
+    <h2>Export marks and route</h2>
+    <p>Everything lives only on this phone. Export after each trip so you have a copy. GPX opens in the Trip map on a computer; KML opens in Google Earth.</p>
+    <div class="row">
+      <button class="btn solid" type="button" id="expGpx">GPX (trip map)</button>
+      <button class="btn solid" type="button" id="expKml">KML (Google Earth)</button>
+      <button class="btn" type="button" id="expCsv">CSV (spreadsheet)</button>
+      <button class="btn" type="button" id="expCopy">Copy as text</button>
+    </div>
+    <div class="row"><button class="btn danger" type="button" id="clearAll">Delete all marks and route</button></div>
+    <div class="msg" id="expMsg" role="status"></div>
+  </section>
+
+  <section id="logWrap"></section>
+</main>
+
+<button id="slate" type="button" hidden aria-label="Close sync slate">
+  <div id="slateDate"></div>
+  <div id="slateTime"></div>
+  <small>Film this screen with your camera for a second. Tap to close.</small>
+</button>
+
+<script src="shared.js"></script>
+<script>
+(function () {
+  'use strict';
+  var TAGS = ['Wildlife', 'Obstacle', 'View', 'Camp', 'Mechanical', 'Funny', 'Turn'];
+  var FRESH_MS = 10000;      // a fix this recent is used straight away
+  var WAIT_MS = 60000;       // how long a mark waits for a fix before giving up
+  var $ = function (id) { return document.getElementById(id); };
+
+  function load(key, fallback) {
+    try { var v = JSON.parse(localStorage.getItem(key)); return v == null ? fallback : v; } catch (e) { return fallback; }
+  }
+  function save(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch (e) { return false; }
+  }
+  var marks = load('tm.marks', []);
+  var cfg = load('tm.cfg', { next: 1, clipStart: '', clipAdjust: 0 });
+  var track = load('tm.track', []);
+  var lastFix = null, openId = null, justId = null, unsaved = 0, trackFull = false;
+  var useFeet = /^en-US/i.test(navigator.language || '');
+
+  function h(tag, props, kids) {
+    var el = document.createElement(tag);
+    for (var k in props || {}) {
+      if (k === 'text') el.textContent = props[k];
+      else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), props[k]);
+      else el.setAttribute(k, props[k]);
+    }
+    (kids || []).forEach(function (c) { if (c) el.appendChild(c); });
+    return el;
+  }
+  function pad(n) { return String(n).padStart(2, '0'); }
+  function fmtTime(t) { var d = new Date(t); return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); }
+  function fmtDay(t) { return new Date(t).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }); }
+  function fmtLocal(t) { var d = new Date(t); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + fmtTime(t); }
+  function fmtCoord(m) { return m.lat.toFixed(5) + ', ' + m.lon.toFixed(5); }
+  function fmtDist(meters) { return useFeet ? Math.round(meters * 3.28084) + ' ft' : Math.round(meters) + ' m'; }
+  function fmtOffset(sec) {
+    sec = Math.floor(sec);
+    var hh = Math.floor(sec / 3600), mm = Math.floor(sec % 3600 / 60), ss = sec % 60;
+    return (hh ? hh + ':' + pad(mm) : mm) + ':' + pad(ss);
+  }
+  // Seconds into the current clip, or null when no clip is set / mark is outside it.
+  function clipOffset(m) {
+    if (!cfg.clipStart) return null;
+    var start = new Date(cfg.clipStart).getTime();
+    if (isNaN(start)) return null;
+    var sec = (m.t - (start - (Number(cfg.clipAdjust) || 0) * 1000)) / 1000;
+    return sec >= 0 && sec < 12 * 3600 ? sec : null;
+  }
+
+  /* ---------- GPS ---------- */
+  function applyFix(m, fix) {
+    m.lat = fix.lat; m.lon = fix.lon; m.acc = fix.acc; m.alt = fix.alt; m.spd = fix.spd; m.hdg = fix.hdg;
+    m.fixAge = Math.round((fix.ts - m.t) / 1000);   // seconds between tap and fix (negative: fix was just before)
+    m.gps = 'ok';
+  }
+  function onFix(pos) {
+    var c = pos.coords;
+    lastFix = { ts: Date.now(), lat: c.latitude, lon: c.longitude, acc: c.accuracy, alt: c.altitude, spd: c.speed, hdg: c.heading };
+    var changed = false;
+    marks.forEach(function (m) { if (m.gps === 'wait') { applyFix(m, lastFix); changed = true; } });
+    if (changed) { save('tm.marks', marks); render(); }
+    recordPoint(lastFix);
+    showGps();
+  }
+
+  /* ---------- Route recording ---------- */
+  // Keeps a point when we have moved at least 10 m, skipping poor fixes. Saved every 10 points and when the app is hidden.
+  function recordPoint(fix) {
+    if (!cfg.rec || fix.acc > 50) return;
+    var last = track[track.length - 1];
+    if (last && (fix.ts - last[0] < 2000 || TM.dist(last[1], last[2], fix.lat, fix.lon) < 10)) return;
+    track.push([fix.ts, +fix.lat.toFixed(5), +fix.lon.toFixed(5), fix.alt == null ? null : Math.round(fix.alt)]);
+    if (++unsaved >= 10) saveTrack();
+    showRoute();
+  }
+  function saveTrack() { if (!unsaved) return; unsaved = 0; trackFull = !save('tm.track', track); showRoute(); }
+  function showRoute() {
+    var on = !!cfg.rec, len = track.length ? TM.fmtLength(TM.trackLength(track)) + ' · ' + track.length + ' points' : '';
+    $('route').dataset.on = String(on);
+    $('routeBtn').textContent = on ? 'Stop route' : (track.length ? 'Resume route' : 'Start route');
+    $('routeState').textContent = on ? 'Recording route' + (len ? ' · ' + len : '') : (len ? 'Route paused · ' + len : 'Route recording is off');
+    $('routeSub').textContent = trackFull ? 'Phone storage for this app is full. Export, then delete, to keep recording.'
+      : on ? 'Records only while this app is open on screen. The screen is kept awake.'
+      : 'Records your path so photos and clips can be placed on the map.';
+  }
+  function onGpsErr(err) {
+    if (err && err.code === 1) { gpsDenied = true; showGps(); }
+  }
+  var gpsDenied = false;
+  function showGps() {
+    var st = $('gpsState'), tx = $('gpsText');
+    if (!('geolocation' in navigator)) { st.dataset.q = 'none'; tx.textContent = 'No GPS on this device'; return; }
+    if (gpsDenied) {
+      st.dataset.q = 'none'; tx.textContent = 'Location blocked';
+      $('coordsSub').textContent = 'Marks will save the time only. Turn on location for this app in your phone settings.';
+      return;
+    }
+    if (!lastFix) return;
+    var age = (Date.now() - lastFix.ts) / 1000;
+    if (age > 30) { st.dataset.q = 'fair'; tx.textContent = 'GPS stale (' + Math.round(age) + ' s)'; }
+    else { st.dataset.q = lastFix.acc <= 25 ? 'good' : 'fair'; tx.textContent = 'GPS ±' + fmtDist(lastFix.acc); }
+    $('coords').firstChild.textContent = fmtCoord(lastFix);
+    $('coordsSub').textContent = lastFix.alt != null ? 'Elevation ' + fmtDist(lastFix.alt) : 'Elevation not available';
+  }
+  function startGps() {
+    if (!('geolocation' in navigator)) { showGps(); return; }
+    navigator.geolocation.watchPosition(onFix, onGpsErr, { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
+  }
+  // Marks still waiting after WAIT_MS keep their time and give up on location.
+  function expirePending() {
+    var changed = false, now = Date.now();
+    marks.forEach(function (m) { if (m.gps === 'wait' && now - m.t > WAIT_MS) { m.gps = 'none'; changed = true; } });
+    if (changed) { save('tm.marks', marks); render(); }
+  }
+
+  /* ---------- Marking ---------- */
+  function addMark() {
+    var m = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), n: cfg.next++, t: Date.now(), tag: '', note: '', gps: 'wait' };
+    if (lastFix && m.t - lastFix.ts < FRESH_MS) applyFix(m, lastFix);
+    else if (gpsDenied || !('geolocation' in navigator)) m.gps = 'none';
+    marks.push(m);
+    var ok = save('tm.marks', marks); save('tm.cfg', cfg);
+    if (navigator.vibrate) navigator.vibrate(60);
+    var b = $('mark'); b.classList.add('hit'); setTimeout(function () { b.classList.remove('hit'); }, 150);
+    $('markSub').textContent = ok ? '#' + m.n + ' saved ' + fmtTime(m.t) : 'Storage full — export and clear';
+    justId = m.id;
+    render();
+    startVoice(m);
+  }
+  /* ---------- Voice notes: 30 seconds of audio per mark, turned into text where the phone can ---------- */
+  var VOICE_MS = 30000;
+  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  var canRecord = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder);
+  var voice = null, micBlocked = false, audioUrls = {};
+  if (cfg.voice == null) cfg.voice = true;
+  function startVoice(m) {
+    stopVoice();
+    if (!cfg.voice || !canRecord) return;
+    var v = voice = { m: m, chunks: [], base: '', finalText: '', interim: '', t0: Date.now(), stopped: false, restarts: 0 };
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      v.stream = stream; micBlocked = false;
+      if (v.stopped) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+      var type = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm'].filter(function (t) { return MediaRecorder.isTypeSupported(t); })[0];
+      v.rec = new MediaRecorder(stream, type ? { mimeType: type } : undefined);
+      v.rec.ondataavailable = function (e) { if (e.data && e.data.size) v.chunks.push(e.data); };
+      v.rec.onstop = function () { finishVoice(v); };
+      v.rec.start();
+      v.t0 = Date.now();
+      listen(v);
+      v.timer = setTimeout(function () { stopVoice(v); }, VOICE_MS);
+      v.tick = setInterval(showVoice, 250);
+      showVoice();
+    }, function () { v.stopped = true; if (voice === v) voice = null; micBlocked = true; showVoice(); showVoiceRow(); });
+    showVoice();
+  }
+  function listen(v) {
+    if (!SR) return;
+    var sr;
+    try { sr = new SR(); } catch (e) { return; }
+    v.sr = sr; sr.continuous = true; sr.interimResults = true; sr.lang = navigator.language || 'en-US';
+    sr.onresult = function (e) {
+      var fin = '', inter = '';
+      for (var i = 0; i < e.results.length; i++) { if (e.results[i].isFinal) fin += e.results[i][0].transcript + ' '; else inter += e.results[i][0].transcript; }
+      v.finalText = v.base + fin; v.interim = inter; v.heardAny = true; showVoice();
+    };
+    sr.onerror = function (e) { if (/not-allowed|service-not-allowed|network|audio-capture|language-not-supported/.test(e.error)) v.srDead = e.error; };
+    sr.onend = function () {
+      v.base = v.finalText + (v.interim ? v.interim + ' ' : ''); v.finalText = v.base; v.interim = '';
+      if (!v.stopped && !v.srDead && v.restarts++ < 6) listen(v);   // the phone ends a session at each pause in speech
+    };
+    try { sr.start(); } catch (e) { v.srDead = 'start'; }
+  }
+  function stopVoice(v) {
+    v = v || voice;
+    if (!v || v.stopped) return;
+    v.stopped = true; clearTimeout(v.timer); clearInterval(v.tick);
+    if (v.sr) { try { v.sr.stop(); } catch (e) {} }
+    if (v.rec && v.rec.state !== 'inactive') v.rec.stop();
+    if (voice === v) voice = null;
+    showVoice();
+  }
+  function finishVoice(v) {
+    if (v.stream) v.stream.getTracks().forEach(function (t) { t.stop(); });
+    setTimeout(function () {                    // the last words can arrive a moment after recording stops
+      var m = v.m;
+      if (marks.indexOf(m) < 0) return;
+      var text = (v.finalText + ' ' + v.interim).replace(/\s+/g, ' ').trim();
+      if (text) { m.heard = text; m.note = m.note ? m.note + ' — ' + text : text; }
+      var blob = v.chunks.length ? new Blob(v.chunks, { type: (v.rec.mimeType || 'audio/webm').split(';')[0] }) : null;
+      (blob ? TM.audioPut(m.id, blob).then(function () { m.audio = blob.type; }, function () { m.audioLost = true; }) : Promise.resolve()).then(function () {
+        save('tm.marks', marks); render();
+      });
+    }, 900);
+  }
+  function showVoice() {
+    var live = voice && voice.m.id === justId, jm = marks.filter(function (m) { return m.id === justId; })[0];
+    $('voiceBar').hidden = !live;
+    var heard = $('voiceHeard'), text = '';
+    if (live) {
+      var left = Math.max(0, Math.ceil((VOICE_MS - (Date.now() - voice.t0)) / 1000));
+      $('voiceText').textContent = voice.rec ? 'Recording voice note · ' + left + ' s left' : 'Starting microphone…';
+      text = (voice.finalText + ' ' + voice.interim).trim();
+      heard.classList.toggle('has', !!text);
+      if (!text) text = !SR || voice.srDead ? 'Saving the audio. This phone cannot turn speech into text right now, so play it back later.' : 'Say what just happened…';
+    } else if (jm && cfg.voice && micBlocked) {
+      text = 'No voice note: the microphone is blocked. Allow it for this app in your phone settings.'; heard.classList.remove('has');
+    } else if (jm && jm.note) { text = '“' + jm.note + '”'; heard.classList.add('has'); }
+    else if (jm && jm.audio) { text = 'Voice note saved as audio (no text). Open the mark to play it.'; heard.classList.remove('has'); }
+    heard.hidden = !text; heard.textContent = text;
+  }
+  function showVoiceRow() {
+    var on = !!cfg.voice && canRecord;
+    $('voiceRow').dataset.on = String(on && !micBlocked);
+    $('voiceState').textContent = !canRecord ? 'Voice notes are not available in this browser' : on ? (micBlocked ? 'Voice notes on, but the microphone is blocked' : 'Voice note on each mark') : 'Voice notes are off';
+    $('voiceSub').textContent = !canRecord ? 'Marks still save time and location.' : on ? 'Each mark records 30 seconds. Tap Stop to end early.' : 'Marks save time and location only.';
+    $('voiceBtn').textContent = on ? 'Turn off' : 'Turn on';
+    $('voiceBtn').hidden = !canRecord;
+  }
+  function audioPlayer(m) {
+    var a = h('audio', { controls: '', preload: 'metadata' });
+    if (audioUrls[m.id]) a.src = audioUrls[m.id];
+    else TM.audioGet(m.id).then(function (blob) { if (blob) { audioUrls[m.id] = URL.createObjectURL(blob); a.src = audioUrls[m.id]; } });
+    return a;
+  }
+  function dropAudio(id) { if (audioUrls[id]) { URL.revokeObjectURL(audioUrls[id]); delete audioUrls[id]; } TM.audioDel(id); }
+
+  function setTag(m, tag) { m.tag = m.tag === tag ? '' : tag; save('tm.marks', marks); render(); }
+  function chipRow(m) {
+    return h('div', { class: 'chips' }, TAGS.map(function (tag) {
+      return h('button', { class: 'chip', type: 'button', 'aria-pressed': String(m.tag === tag), text: tag, onclick: function () { setTag(m, tag); } });
+    }));
+  }
+
+  /* ---------- Rendering ---------- */
+  function mapsUrl(m) {
+    var q = m.lat.toFixed(6) + ',' + m.lon.toFixed(6);
+    return /iPhone|iPad|Macintosh/.test(navigator.userAgent) ? 'https://maps.apple.com/?ll=' + q + '&q=Mark%20' + m.n : 'https://www.google.com/maps?q=' + q;
+  }
+  function itemBody(m) {
+    var note = h('input', { class: 'note-input', id: 'note-' + m.id, type: 'text', placeholder: 'Add a note (what happened?)', 'aria-label': 'Note for mark ' + m.n });
+    note.value = m.note;
+    note.addEventListener('change', function () { m.note = note.value.trim(); save('tm.marks', marks); render(); });
+    var copy = h('button', { class: 'btn', type: 'button', text: 'Copy coordinates' });
+    copy.addEventListener('click', function () {
+      copyText(m.lat.toFixed(6) + ', ' + m.lon.toFixed(6)).then(function (ok) { copy.textContent = ok ? 'Copied' : 'Copy failed'; });
+    });
+    var del = h('button', { class: 'btn danger', type: 'button', text: 'Delete' });
+    del.addEventListener('click', function () {
+      if (del.dataset.armed) { if (voice && voice.m === m) stopVoice(); dropAudio(m.id); marks = marks.filter(function (x) { return x.id !== m.id; }); save('tm.marks', marks); openId = null; render(); }
+      else { del.dataset.armed = '1'; del.textContent = 'Tap again to delete'; setTimeout(function () { delete del.dataset.armed; del.textContent = 'Delete'; }, 3000); }
+    });
+    var hasFix = m.gps === 'ok';
+    return h('div', { class: 'item-body' }, [
+      chipRow(m), note,
+      m.audio ? audioPlayer(m) : null,
+      m.audio ? h('div', { class: 'row' }, [h('button', { class: 'btn', type: 'button', text: 'Save audio file', onclick: function () {
+        TM.audioGet(m.id).then(function (blob) { if (blob) TM.sendFile('mark-' + m.n + '-voice.' + (/mp4/.test(blob.type) ? 'm4a' : 'webm'), blob, blob.type); });
+      } })]) : null,
+      h('div', { class: 'row' }, [
+        hasFix ? h('a', { class: 'btn', href: mapsUrl(m), target: '_blank', rel: 'noopener', text: 'Open in maps' }) : null,
+        hasFix ? copy : null, del
+      ])
+    ]);
+  }
+  function item(m) {
+    var off = clipOffset(m), loc;
+    if (m.gps === 'ok') {
+      loc = fmtCoord(m) + ' · ±' + fmtDist(m.acc) + (m.alt != null ? ' · ' + fmtDist(m.alt) + ' elev' : '');
+    } else loc = m.gps === 'wait' ? 'Waiting for GPS fix…' : 'No location (time only)';
+    if (m.audio) loc += ' · voice note';
+    var meta = h('div', { class: 'meta' }, [
+      m.tag ? h('b', { text: m.tag + ' · ' }) : null,
+      m.note ? h('b', { text: m.note + ' · ' }) : null,
+      document.createTextNode(loc)
+    ]);
+    var open = openId === m.id;
+    var head = h('button', { class: 'item-head', type: 'button', 'aria-expanded': String(open), onclick: function () { openId = open ? null : m.id; render(); } }, [
+      h('span', { class: 'num', text: '#' + m.n }),
+      h('span', { class: 'time', text: fmtTime(m.t) }),
+      h('span', { class: 'offset', text: off == null ? '' : '▶ ' + fmtOffset(off) }),
+      meta
+    ]);
+    return h('li', { class: 'item' }, [head, open ? itemBody(m) : null]);
+  }
+  function render() {
+    var wrap = $('logWrap'), focusId = document.activeElement && document.activeElement.id;
+    wrap.textContent = '';
+    if (!marks.length) {
+      wrap.appendChild(h('div', { class: 'empty' }, [
+        h('b', { text: 'No marks yet' }),
+        document.createTextNode('Tap MARK when something happens. Each mark saves the exact time and your GPS position so you can find the moment in your footage later.')
+      ]));
+    }
+    var day = null, list = null;
+    marks.slice().reverse().forEach(function (m) {
+      var d = fmtDay(m.t);
+      if (d !== day) { day = d; wrap.appendChild(h('h2', { class: 'day', text: d })); list = h('ul', { class: 'log' }); wrap.appendChild(list); }
+      list.appendChild(item(m));
+    });
+    var jm = marks.filter(function (m) { return m.id === justId; })[0];
+    $('just').hidden = !jm;
+    if (jm) {
+      $('justText').textContent = '#' + jm.n + ' at ' + fmtTime(jm.t);
+      var jc = $('justChips'); jc.replaceWith(Object.assign(chipRow(jm), { id: 'justChips' }));
+    }
+    showVoice();
+    if (focusId && $(focusId)) $(focusId).focus();
+  }
+
+  /* ---------- Panels ---------- */
+  document.querySelectorAll('.tool[data-panel]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var target = $(btn.dataset.panel), show = target.hidden;
+      document.querySelectorAll('.panel').forEach(function (p) { p.hidden = true; });
+      document.querySelectorAll('.tool[data-panel]').forEach(function (b) { b.setAttribute('aria-expanded', 'false'); });
+      target.hidden = !show; btn.setAttribute('aria-expanded', String(show));
+    });
+  });
+  $('clipStart').value = cfg.clipStart || '';
+  $('clipAdjust').value = cfg.clipAdjust || 0;
+  function clipChanged() { cfg.clipStart = $('clipStart').value; cfg.clipAdjust = Number($('clipAdjust').value) || 0; save('tm.cfg', cfg); render(); }
+  $('clipStart').addEventListener('input', clipChanged);
+  $('clipAdjust').addEventListener('input', clipChanged);
+  $('clipClear').addEventListener('click', function () { $('clipStart').value = ''; $('clipAdjust').value = 0; clipChanged(); });
+
+  /* ---------- Export ---------- */
+  function csvCell(v) { v = v == null ? '' : String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
+  function toCsv() {
+    var rows = [['mark', 'local_time', 'utc_time', 'latitude', 'longitude', 'accuracy_m', 'elevation_m', 'speed_mps', 'heading_deg', 'tag', 'note', 'clip_offset']];
+    marks.forEach(function (m) {
+      var ok = m.gps === 'ok', off = clipOffset(m), r = function (v, d) { return v == null ? '' : v.toFixed(d); };
+      rows.push([m.n, fmtLocal(m.t), new Date(m.t).toISOString(), ok ? m.lat.toFixed(6) : '', ok ? m.lon.toFixed(6) : '',
+        ok ? r(m.acc, 0) : '', ok ? r(m.alt, 0) : '', ok ? r(m.spd, 1) : '', ok ? r(m.hdg, 0) : '', m.tag, m.note, off == null ? '' : fmtOffset(off)]);
+    });
+    return rows.map(function (r) { return r.map(csvCell).join(','); }).join('\r\n') + '\r\n';
+  }
+  function toGpx() { return TM.toGpx(marks, track); }
+  function toText() {
+    return marks.map(function (m) {
+      var off = clipOffset(m);
+      return '#' + m.n + '  ' + fmtLocal(m.t) + (off == null ? '' : '  [' + fmtOffset(off) + ' into clip]') +
+        (m.gps === 'ok' ? '  ' + m.lat.toFixed(6) + ', ' + m.lon.toFixed(6) : '  (no location)') +
+        (m.tag ? '  ' + m.tag : '') + (m.note ? '  — ' + m.note : '');
+    }).join('\n');
+  }
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text).then(function () { return true; }, function () { return false; });
+    return Promise.resolve(false);
+  }
+  function stamp() { var d = new Date(); return d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()); }
+  function sendFile(name, text, type) {
+    var msg = $('expMsg');
+    if (!marks.length && !track.length) { msg.textContent = 'Nothing to export yet.'; return; }
+    var file = null;
+    try { file = new File([text], name, { type: type }); } catch (e) {}
+    if (file && navigator.canShare && navigator.canShare({ files: [file] })) {
+      navigator.share({ files: [file], title: name }).then(function () { msg.textContent = 'Shared ' + name + '.'; }, function () { msg.textContent = 'Share cancelled.'; });
+      return;
+    }
+    var url = URL.createObjectURL(new Blob([text], { type: type }));
+    var a = h('a', { href: url, download: name }); document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
+    msg.textContent = 'Saved ' + name + ' to your downloads.';
+  }
+  $('expCsv').addEventListener('click', function () { sendFile('trail-marks-' + stamp() + '.csv', toCsv(), 'text/csv'); });
+  $('expGpx').addEventListener('click', function () { saveTrack(); sendFile('trail-marks-' + stamp() + '.gpx', toGpx(), 'application/gpx+xml'); });
+  $('expKml').addEventListener('click', function () { saveTrack(); sendFile('trail-marks-' + stamp() + '.kml', TM.toKml(marks, track), 'application/vnd.google-earth.kml+xml'); });
+  $('expCopy').addEventListener('click', function () {
+    if (!marks.length) { $('expMsg').textContent = 'Nothing to copy yet.'; return; }
+    copyText(toText()).then(function (ok) { $('expMsg').textContent = ok ? 'Copied ' + marks.length + ' marks.' : 'Copy failed. Use CSV instead.'; });
+  });
+  $('clearAll').addEventListener('click', function () {
+    var b = $('clearAll');
+    if (b.dataset.armed) {
+      stopVoice(); TM.audioClear(); audioUrls = {};
+      marks = []; track = []; unsaved = 0; trackFull = false; cfg.next = 1; justId = openId = null;
+      save('tm.marks', marks); save('tm.track', track); save('tm.cfg', cfg);
+      delete b.dataset.armed; b.textContent = 'Delete all marks and route'; $('expMsg').textContent = 'All marks and the route deleted.'; render(); showRoute();
+    } else {
+      b.dataset.armed = '1'; b.textContent = 'Tap again to delete ' + marks.length + ' marks and the route';
+      setTimeout(function () { delete b.dataset.armed; b.textContent = 'Delete all marks and route'; }, 4000);
+    }
+  });
+
+  /* ---------- Sync slate ---------- */
+  var slateRaf = 0;
+  function slateTick() {
+    var d = new Date();
+    $('slateTime').textContent = fmtTime(d) + '.' + Math.floor(d.getMilliseconds() / 100);
+    slateRaf = requestAnimationFrame(slateTick);
+  }
+  $('slateBtn').addEventListener('click', function () {
+    var d = new Date();
+    $('slateDate').textContent = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+    $('slate').hidden = false; slateTick();
+  });
+  $('slate').addEventListener('click', function () { cancelAnimationFrame(slateRaf); $('slate').hidden = true; });
+
+  /* ---------- Boot ---------- */
+  $('mark').addEventListener('click', addMark);
+  $('routeBtn').addEventListener('click', function () { cfg.rec = !cfg.rec; save('tm.cfg', cfg); saveTrack(); showRoute(); if (cfg.rec && lastFix) recordPoint(lastFix); });
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') saveTrack(); });
+  window.addEventListener('pagehide', saveTrack);
+  $('voiceStop').addEventListener('click', function () { stopVoice(); });
+  $('voiceBtn').addEventListener('click', function () { cfg.voice = !cfg.voice; save('tm.cfg', cfg); if (!cfg.voice) stopVoice(); micBlocked = false; showVoiceRow(); showVoice(); });
+  render(); showRoute(); showVoiceRow(); startGps();
+  setInterval(function () { expirePending(); showGps(); }, 5000);
+
+  // Keep the screen awake while the app is open, where the phone allows it.
+  function wake() { if (navigator.wakeLock && document.visibilityState === 'visible') navigator.wakeLock.request('screen').catch(function () {}); }
+  document.addEventListener('visibilitychange', wake); wake();
+  // Ask the browser not to evict saved marks.
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
+  // Offline support.
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(function () {});
+})();
+</script>
+</body>
+</html>
