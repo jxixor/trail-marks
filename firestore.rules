@@ -1,37 +1,80 @@
 rules_version = '2';
 
-// Trail Marks: a trip is readable and writable only by people who joined it.
-// Paste this file into Firebase console → Firestore Database → Rules → Publish.
+// Trail Marks access rules.
+// Paste this whole file into Firebase console → Firestore Database → Rules → Publish.
+//
+// Who can do what:
+//  - The app owner is the first account to sign in after these rules are published (stored in config/owner).
+//  - Shared trips can be created by the app owner and by anyone who has been invited to a trip.
+//  - A trip can be joined only by Google accounts whose email its organizer has added.
+//  - Members read everything in their trip and write only their own marks and route.
+//  - The organizer can rename, close, invite, and remove people.
 service cloud.firestore {
   match /databases/{database}/documents {
 
     function signedIn() { return request.auth != null; }
+    function verified() { return signedIn() && request.auth.token.email_verified == true; }
+    function email() { return request.auth.token.email.lower(); }
+    function appOwner() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/config/owner)
+        && get(/databases/$(database)/documents/config/owner).data.uid == request.auth.uid;
+    }
+    function canCreate() {
+      return appOwner() || (verified() && exists(/databases/$(database)/documents/allowed/$(email())));
+    }
     function trip(tripId) { return get(/databases/$(database)/documents/trips/$(tripId)).data; }
     function isMember(tripId) { return signedIn() && request.auth.uid in trip(tripId).memberIds; }
     function isOpen(tripId) { return trip(tripId).closed != true; }
+    function isOrganizer(tripId) { return signedIn() && trip(tripId).ownerId == request.auth.uid; }
+    function invitedTo(data) { return verified() && email() in data.get('invited', []); }
+    function validName(data) { return data.name is string && data.name.size() > 0 && data.name.size() <= 80; }
+    function validLists(data) {
+      return data.memberIds is list && data.memberIds.size() <= 50
+        && data.get('invited', []) is list && data.get('invited', []).size() <= 100;
+    }
+
+    // The app owner: claimed once, never changed from the app.
+    match /config/owner {
+      allow get: if signedIn();
+      allow create: if verified()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid', 'at']);
+    }
+
+    // One document per invited email address. Having one lets that account create its own shared trips.
+    match /allowed/{addr} {
+      allow get: if verified() && addr == email();
+      allow create, update: if canCreate()
+        && addr == addr.lower() && addr.size() <= 120
+        && request.resource.data.by == request.auth.uid
+        && request.resource.data.keys().hasOnly(['by', 'at']);
+      allow delete: if appOwner();
+    }
 
     match /trips/{tripId} {
-      // Anyone signed in who has the invite link (the id is long and random) can look at the trip header to join.
-      allow get: if signedIn();
-      // Listing only ever returns trips you are a member of.
+      // Only members and invited accounts can see a trip, even with its link.
+      allow get: if signedIn() && (request.auth.uid in resource.data.memberIds || invitedTo(resource.data));
       allow list: if signedIn() && request.auth.uid in resource.data.memberIds;
 
-      allow create: if signedIn()
+      allow create: if canCreate()
         && request.resource.data.ownerId == request.auth.uid
         && request.resource.data.memberIds == [request.auth.uid]
-        && request.resource.data.name is string
-        && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 80;
+        && validName(request.resource.data)
+        && validLists(request.resource.data);
 
-      // The owner may rename, close or reopen, but not hand the trip to someone else or edit the member list.
-      // Anyone else may only add themselves as a member, and only while the trip is open.
       allow update: if signedIn() && (
+        // The organizer: rename, close or reopen, invite, remove people. Cannot hand the trip away or leave it.
         ( resource.data.ownerId == request.auth.uid
           && request.resource.data.ownerId == resource.data.ownerId
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'closed', 'closedAt', 'members'])
-          && request.resource.data.name is string
-          && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 80 )
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'closed', 'closedAt', 'members', 'memberIds', 'invited'])
+          && validName(request.resource.data)
+          && validLists(request.resource.data)
+          && request.auth.uid in request.resource.data.memberIds )
         ||
+        // An invited account adds itself, and only itself, while the trip is open.
         ( resource.data.closed != true
+          && invitedTo(resource.data)
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'members'])
           && !(request.auth.uid in resource.data.memberIds)
           && request.resource.data.memberIds.size() == resource.data.memberIds.size() + 1
@@ -40,7 +83,7 @@ service cloud.firestore {
           && request.resource.data.memberIds.size() <= 50
           && request.resource.data.members.diff(resource.data.members).affectedKeys().hasOnly([request.auth.uid]) )
         ||
-        // A member may update their own name card.
+        // A member updates their own name card.
         ( request.auth.uid in resource.data.memberIds
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members'])
           && request.resource.data.members.diff(resource.data.members).affectedKeys().hasOnly([request.auth.uid]) )
@@ -48,20 +91,21 @@ service cloud.firestore {
 
       allow delete: if signedIn() && resource.data.ownerId == request.auth.uid;
 
-      // Marks and route pieces: members read everything, and write only their own while the trip is open.
+      // Marks and route pieces: members read everything and write only their own while the trip is open.
+      // The organizer may also delete anyone's (used when removing a person).
       match /marks/{markId} {
         allow read: if isMember(tripId);
         allow create: if isMember(tripId) && isOpen(tripId) && request.resource.data.uid == request.auth.uid;
         allow update: if isMember(tripId) && isOpen(tripId)
           && resource.data.uid == request.auth.uid && request.resource.data.uid == request.auth.uid;
-        allow delete: if isMember(tripId) && isOpen(tripId) && resource.data.uid == request.auth.uid;
+        allow delete: if (isMember(tripId) && isOpen(tripId) && resource.data.uid == request.auth.uid) || isOrganizer(tripId);
       }
       match /routes/{routeId} {
         allow read: if isMember(tripId);
         allow create: if isMember(tripId) && isOpen(tripId) && request.resource.data.uid == request.auth.uid;
         allow update: if isMember(tripId) && isOpen(tripId)
           && resource.data.uid == request.auth.uid && request.resource.data.uid == request.auth.uid;
-        allow delete: if isMember(tripId) && isOpen(tripId) && resource.data.uid == request.auth.uid;
+        allow delete: if (isMember(tripId) && isOpen(tripId) && resource.data.uid == request.auth.uid) || isOrganizer(tripId);
       }
     }
   }

@@ -108,6 +108,9 @@ button { cursor: pointer; touch-action: manipulation; }
 .who { flex: 1 1 100%; font-size: .92rem; overflow-wrap: anywhere; }
 .members { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: .92rem; color: var(--muted); }
 .members b { color: var(--ink); }
+.members li { display: flex; align-items: center; gap: 8px; }
+.person { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.btn.small { flex: 0 0 auto; min-height: 38px; padding: 0 10px; font-size: .85rem; }
 .by { color: var(--blaze); }
 .route { display: flex; align-items: center; gap: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
 .route-text { flex: 1; min-width: 0; font-size: .9rem; color: var(--muted); }
@@ -495,7 +498,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     var p = $('tripPanel');
     if (p.hidden) return;
     var keep = {}, focusId = document.activeElement && document.activeElement.id;
-    ['tripRename', 'newTripName', 'joinCode'].forEach(function (id) { if ($(id)) keep[id] = $(id).value; });
+    ['tripRename', 'newTripName', 'joinCode', 'inviteEmail'].forEach(function (id) { if ($(id)) keep[id] = $(id).value; });
     p.textContent = '';
     function field(id, label, value, placeholder) {
       var input = h('input', { id: id, type: 'text', maxlength: '80', placeholder: placeholder || '', autocomplete: 'off' });
@@ -507,7 +510,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
 
     // Account
     if (!S.ready) p.appendChild(para('Sharing is not available right now. Open the app once with signal to turn it on.'));
-    else if (S.user) p.appendChild(h('div', { class: 'row' }, [h('span', { class: 'who', text: 'Signed in as ' + S.user.name + (S.user.email ? ' (' + S.user.email + ')' : '') }), btn('Sign out', '', function () { Sync.signOut(); })]));
+    else if (S.user) p.appendChild(h('div', { class: 'row' }, [h('span', { class: 'who', text: 'Signed in as ' + S.user.name + (S.user.email ? ' (' + S.user.email + ')' : '') + (S.appOwner ? ' · app owner' : '') }), btn('Sign out', '', function () { Sync.signOut(); })]));
     else p.appendChild(h('div', { class: 'row' }, [btn('Sign in with Google', 'solid', function () { tripMsg = 'Opening Google sign-in…'; renderTrip(); doSignIn(); })]));
     if (tripMsg) p.appendChild(h('div', { class: 'msg notice', role: 'status', text: tripMsg }));
 
@@ -530,14 +533,46 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
         btn('Copy invite link', 'solid', function () { copyText(url).then(function (ok) { say(ok ? 'Invite link copied.' : 'Copy failed. Press and hold the link to copy it.'); }); }),
         navigator.share ? btn('Send invite', '', function () { navigator.share({ title: trip.name, text: 'Join my trip "' + trip.name + '" in Trail Marks', url: url }).catch(function () {}); }) : null
       ]));
-      p.appendChild(para('People open the link, sign in with Google and join. On an iPhone they can then add the app to their home screen, open it, and paste the same link under Join a trip.'));
-      if (S.members.length) {
-        var counts = {};
-        Sync.state.others.marks.forEach(function (m) { counts[m.uid] = (counts[m.uid] || 0) + 1; });
-        p.appendChild(h('ul', { class: 'members' }, S.members.map(function (m) {
-          var n = m.me ? marks.length : (counts[m.uid] || 0);
-          return h('li', {}, [h('b', { text: m.name + (m.me ? ' (you)' : '') }), h('span', { text: (m.owner ? ' · organizer' : '') + ' · ' + n + (n === 1 ? ' mark' : ' marks') })]);
-        })));
+      p.appendChild(para(mine ? 'Only the Google accounts you add under People can join with this link. They open it, sign in with Google and join.' : 'Only people the organizer has added can join with this link.'));
+      // People: who has joined, who is invited, and (for the organizer) adding and removing.
+      var counts = {}, joined = {};
+      Sync.state.others.marks.forEach(function (m) { counts[m.uid] = (counts[m.uid] || 0) + 1; });
+      var twoTap = function (label, confirm, fn) {
+        return btn(label, 'small danger', function (e) {
+          var b = e.currentTarget;
+          if (!b.dataset.armed) { b.dataset.armed = '1'; b.textContent = confirm; setTimeout(function () { delete b.dataset.armed; b.textContent = label; }, 4000); return; }
+          fn();
+        });
+      };
+      var rows = S.members.map(function (m) {
+        var n = m.me ? marks.length : (counts[m.uid] || 0);
+        if (m.email) joined[m.email] = 1;
+        return h('li', {}, [
+          h('span', { class: 'person' }, [h('b', { text: m.name + (m.me ? ' (you)' : '') }),
+            h('span', { text: (m.owner ? ' · organizer' : '') + (mine && m.email && !m.me ? ' · ' + m.email : '') + ' · ' + n + (n === 1 ? ' mark' : ' marks') })]),
+          mine && !m.me ? twoTap('Remove', 'Tap again: removes them and their marks', function () {
+            say('Removing ' + m.name + '…');
+            Sync.removeMember(m.uid).then(function () { say(m.name + ' was removed from the trip.'); }, function (er) { say(er.message); });
+          }) : null
+        ]);
+      });
+      if (mine) (S.invited || []).forEach(function (addr) {
+        if (joined[addr]) return;
+        rows.push(h('li', {}, [
+          h('span', { class: 'person' }, [h('b', { text: addr }), h('span', { text: ' · invited, not joined yet' })]),
+          twoTap('Remove', 'Tap again to cancel the invite', function () { Sync.uninvite(addr).then(function () { say('Invite for ' + addr + ' cancelled.'); }, function (er) { say(er.message); }); })
+        ]));
+      });
+      p.appendChild(h('h2', { text: 'People' }));
+      if (rows.length) p.appendChild(h('ul', { class: 'members' }, rows));
+      if (mine && !trip.closed) {
+        var addr = h('input', { id: 'inviteEmail', type: 'email', inputmode: 'email', autocomplete: 'off', autocapitalize: 'none', placeholder: 'name@gmail.com' });
+        addr.value = keep.inviteEmail || '';
+        p.appendChild(h('label', { class: 'field', for: 'inviteEmail' }, [h('span', { text: 'Add a person by their Google email' }), addr]));
+        p.appendChild(h('div', { class: 'row' }, [btn('Add person', '', function () {
+          var v = $('inviteEmail').value;
+          Sync.invite(v).then(function () { $('inviteEmail').value = ''; delete keep.inviteEmail; say(v.trim().toLowerCase() + ' can now join. Send them the invite link.'); }, function (er) { say(er.message); });
+        })]));
       }
     }
 

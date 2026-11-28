@@ -19,7 +19,7 @@ var Sync = (function () {
   var ROUTE_EVERY_MS = 60000;      // the unfinished route piece is re-sent at most this often
 
   var S = { ready: false, user: null, error: '', pending: 0, fromCache: true,
-    others: { marks: [], routes: [] }, members: [] };
+    others: { marks: [], routes: [] }, members: [], invited: [], appOwner: false };
   var db = null, auth = null, cb = function () {}, trip = null, getOwn = null;
   var unsub = [], pushTimer = 0, lastRoutePush = 0, cloudMine = {}, markPending = 0, routePending = 0;
 
@@ -35,6 +35,11 @@ var Sync = (function () {
     return (e && e.message) || 'Something went wrong.';
   }
   function fail(e) { S.error = explain(e); cb('status'); }
+  // A live connection to the trip was refused: this account is not (or no longer) a member.
+  function lost(e) {
+    if (/permission-denied/.test((e && e.code) || '')) { S.error = 'You are not part of this shared trip any more. Your own marks are still on this phone.'; stop(); cb('status'); }
+    else fail(e);
+  }
   function withTimeout(p, ms, msg) {
     return Promise.race([p, new Promise(function (_, rej) { setTimeout(function () { rej(new Error(msg)); }, ms); })]);
   }
@@ -55,9 +60,9 @@ var Sync = (function () {
       S.ready = true;
       auth.onAuthStateChanged(function (u) {
         S.user = u ? { uid: u.uid, name: u.displayName || (u.email || '').split('@')[0] || 'Someone', email: u.email || '' } : null;
-        S.error = '';
+        S.error = ''; S.appOwner = false; S.ownerKnown = false;
         restart(); cb('auth');
-        if (u) myTrips().catch(function () {});
+        if (u) { myTrips().catch(function () {}); claimOwner(); }
       });
       auth.getRedirectResult().catch(fail);
     } catch (e) { S.ready = false; S.error = 'Sharing could not start on this device.'; }
@@ -87,12 +92,12 @@ var Sync = (function () {
   function shareTrip(t) {
     try { need(); } catch (e) { return Promise.reject(e); }
     var ref = db.collection('trips').doc(), me = S.user, members = {};
-    members[me.uid] = { name: me.name };
-    var write = ref.set({ name: t.name, ownerId: me.uid, ownerName: me.name, memberIds: [me.uid], members: members, createdAt: Date.now(), closed: !!t.closed });
+    members[me.uid] = { name: me.name, email: me.email.toLowerCase() };
+    var write = ref.set({ name: t.name, ownerId: me.uid, ownerName: me.name, memberIds: [me.uid], members: members, invited: [], createdAt: Date.now(), closed: !!t.closed });
     return withTimeout(write, 15000, 'No connection. Sharing a trip needs signal.').then(function () {
       TM.trips.update(t.id, { cloudId: ref.id, ownerId: me.uid });
       return ref.id;
-    }, function (e) { throw new Error(explain(e)); });
+    }, function (e) { throw new Error(/permission-denied/.test(e.code || '') ? 'Only the app owner and people who have been invited to a trip can share trips.' : explain(e)); });
   }
   function parseInvite(text) {
     text = String(text || '').trim();
@@ -106,7 +111,10 @@ var Sync = (function () {
       if (!snap.exists) throw new Error('That invite does not match a trip. Check the link.');
       var d = snap.data();
       return { name: d.name, ownerName: d.ownerName || 'Someone', closed: !!d.closed, count: (d.memberIds || []).length, isMember: (d.memberIds || []).indexOf(S.user.uid) >= 0, ownerId: d.ownerId };
-    }, function (e) { throw new Error(explain(e)); });
+    }, function (e) {
+      if (/permission-denied/.test(e.code || '')) throw new Error('This trip is invite-only, and ' + S.user.email + ' is not on its list. Ask the organizer to add that exact Google address, or sign in with the account they invited.');
+      throw new Error(explain(e));
+    });
   }
   function join(cloudId) {
     return peek(cloudId).then(function (info) {
@@ -114,7 +122,7 @@ var Sync = (function () {
       if (!info.isMember) {
         if (info.closed) throw new Error('“' + info.name + '” is closed, so nobody new can join it.');
         var upd = { memberIds: firebase.firestore.FieldValue.arrayUnion(S.user.uid) };
-        upd['members.' + S.user.uid] = { name: S.user.name };
+        upd['members.' + S.user.uid] = { name: S.user.name, email: S.user.email.toLowerCase() };
         done = withTimeout(db.collection('trips').doc(cloudId).update(upd), 15000, 'No connection. Joining a trip needs signal.');
       }
       return done.then(function () {
@@ -140,6 +148,50 @@ var Sync = (function () {
     return withTimeout(db.collection('trips').doc(trip.cloudId).update(patch), 15000, 'No connection. This change needs signal.')
       .catch(function (e) { throw new Error(explain(e)); });
   }
+  // The first account to sign in becomes the app owner (see firestore.rules).
+  function claimOwner(attempt) {
+    attempt = attempt || 0;
+    var u = auth.currentUser;
+    if (!u) return;
+    var ref = db.collection('config').doc('owner');
+    // Wait for the sign-in token before asking, and always ask the server: a stale or early answer must never decide this.
+    u.getIdToken().then(function () { return ref.get({ source: 'server' }); }).then(function (snap) {
+      if (snap.exists) return snap.data().uid;
+      return ref.set({ uid: u.uid, at: Date.now() }).then(function () { return ref.get({ source: 'server' }); }).then(function (again) { return again.data().uid; });
+    }).then(function (ownerUid) {
+      if (auth.currentUser !== u) return;
+      S.appOwner = ownerUid === u.uid; S.ownerKnown = true; cb('status');
+    }).catch(function () {
+      if (auth.currentUser === u && attempt < 6) setTimeout(function () { claimOwner(attempt + 1); }, 2000 * (attempt + 1));
+    });
+  }
+  /* ---------- Organizer: who may join ---------- */
+  var FV = function () { return firebase.firestore.FieldValue; };
+  function invite(addr) {
+    addr = String(addr || '').trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(addr)) return Promise.reject(new Error('Enter a full email address, like name@gmail.com.'));
+    try { need(); } catch (e) { return Promise.reject(e); }
+    db.collection('allowed').doc(addr).set({ by: S.user.uid, at: Date.now() }).catch(function () {});
+    return updateTrip({ invited: FV().arrayUnion(addr) });
+  }
+  function uninvite(addr) { return updateTrip({ invited: FV().arrayRemove(addr) }); }
+  // Takes a person off the trip and deletes their marks and route from the shared copy.
+  function removeMember(uid) {
+    var m = S.members.filter(function (x) { return x.uid === uid; })[0], upd = { memberIds: FV().arrayRemove(uid) };
+    upd['members.' + uid] = FV().delete();
+    if (m && m.email) upd.invited = FV().arrayRemove(m.email);
+    var ref = db.collection('trips').doc(trip.cloudId);
+    return updateTrip(upd).then(function () {
+      return Promise.all(['marks', 'routes'].map(function (c) {
+        return ref.collection(c).where('uid', '==', uid).get().then(function (snap) {
+          var refs = []; snap.forEach(function (d) { refs.push(d.ref); });
+          var jobs = [];
+          for (var i = 0; i < refs.length; i += 400) { var b = db.batch(); refs.slice(i, i + 400).forEach(function (r) { b.delete(r); }); jobs.push(b.commit()); }
+          return Promise.all(jobs);
+        });
+      }));
+    }).catch(function (e) { throw new Error(explain(e)); });
+  }
   function inviteUrl(t) { return location.origin + location.pathname.replace(/[^/]*$/, '') + '?join=' + t.cloudId; }
 
   /* ---------- Live sync for the open trip ---------- */
@@ -147,7 +199,7 @@ var Sync = (function () {
   function stop() { unsub.forEach(function (u) { try { u(); } catch (e) {} }); unsub = []; }
   function restart() {
     stop();
-    cloudMine = {}; markPending = routePending = 0; S.pending = 0; S.members = [];
+    cloudMine = {}; markPending = routePending = 0; S.pending = 0; S.members = []; S.invited = [];
     S.others = trip ? TM.load('tm.others:' + trip.id, { marks: [], routes: [] }) : { marks: [], routes: [] };
     if (!S.ready || !S.user || !trip || !trip.cloudId) return;
     var ref = db.collection('trips').doc(trip.cloudId), me = S.user.uid;
@@ -157,9 +209,10 @@ var Sync = (function () {
       var d = snap.data();
       if (!snap.metadata.hasPendingWrites) S.error = '';
       trip = TM.trips.update(trip.id, { name: d.name, closed: !!d.closed, ownerId: d.ownerId }) || trip;
-      S.members = (d.memberIds || []).map(function (uid) { return { uid: uid, name: ((d.members || {})[uid] || {}).name || 'Someone', owner: uid === d.ownerId, me: uid === me }; });
+      S.members = (d.memberIds || []).map(function (uid) { var c = (d.members || {})[uid] || {}; return { uid: uid, name: c.name || 'Someone', email: c.email || '', owner: uid === d.ownerId, me: uid === me }; });
+      S.invited = d.invited || [];
       cb('trip');
-    }, fail));
+    }, lost));
 
     unsub.push(ref.collection('marks').onSnapshot({ includeMetadataChanges: true }, function (snap) {
       var others = [], mine = {}, pend = 0;
@@ -174,7 +227,7 @@ var Sync = (function () {
       restoreMine();
       TM.save('tm.others:' + trip.id, S.others);
       cb('others');
-    }, fail));
+    }, lost));
 
     unsub.push(ref.collection('routes').onSnapshot({ includeMetadataChanges: true }, function (snap) {
       var by = {}, pend = 0;
@@ -202,7 +255,7 @@ var Sync = (function () {
       S.others.routes = routes;
       TM.save('tm.others:' + trip.id, S.others);
       cb('others');
-    }, fail));
+    }, lost));
 
     push(true);
   }
@@ -280,6 +333,6 @@ var Sync = (function () {
     return { code: 'ok', text: 'Shared · up to date' };
   }
 
-  return { state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
+  return { invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
     peek: peek, join: join, myTrips: myTrips, updateTrip: updateTrip, inviteUrl: inviteUrl, attach: attach, touch: touch, status: status };
 })();
