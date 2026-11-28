@@ -83,6 +83,8 @@ button { cursor: pointer; }
 /* Map pins */
 .pin { display: flex; align-items: center; justify-content: center; font: 700 12px var(--mono); border: 2px solid #fff; box-shadow: 0 1px 5px rgb(0 0 0 / .5); }
 .pin-mark { background: #e8590c; color: #fff; border-radius: 50%; }
+.pin-other { background: #1c6fd1; }
+.badge.mark.other { background: #1c6fd1; color: #fff; }
 .pin-video { background: #13201a; color: #fff; border-radius: 8px; font-size: 14px; }
 .pin-photo { background: #13201a; border-radius: 8px; overflow: hidden; }
 .pin-photo img { width: 100%; height: 100%; object-fit: cover; }
@@ -126,6 +128,10 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
 <script src="vendor/leaflet.js"></script>
 <script src="vendor/exifr.js"></script>
 <script src="shared.js"></script>
+<script src="vendor/firebase-app-compat.js"></script>
+<script src="vendor/firebase-auth-compat.js"></script>
+<script src="vendor/firebase-firestore-compat.js"></script>
+<script src="sync.js"></script>
 <script>
 (function () {
   'use strict';
@@ -134,7 +140,8 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
   var $ = function (id) { return document.getElementById(id); };
   var fmtTime = TM.fmtTime, fmtLocal = TM.fmtLocal, fmtOffset = TM.fmtOffset;
 
-  var marks = [], track = [], source = 'phone';
+  var marks = [], track = [], otherRoutes = [], source = 'phone', trip = TM.trips.cur();
+  var ROUTE_COLORS = ['#1c6fd1', '#7b3fc4', '#0b8a7a', '#c2378a', '#5b6b00'];
   var media = [];          // { id, file, url, thumb, kind, name, t0, tSrc, shift, t, dur, own, lat, lon, locSrc }
   var shifts = TM.load('tm.shifts', {});
   var sel = null;          // { type: 'mark' | 'media', id }
@@ -154,8 +161,14 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
 
   function loadData() {
     var imp = TM.load('tm.import', null);
+    trip = TM.trips.cur();
     if (imp && (imp.marks.length || imp.track.length)) { marks = imp.marks; track = imp.track; source = 'import'; }
-    else { marks = TM.load('tm.marks', []); track = TM.load('tm.track', []); source = 'phone'; }
+    else {
+      var o = Sync.state.others;
+      marks = TM.load('tm.marks:' + trip.id, []).concat(o.marks.map(function (m) { var c = {}; for (var k in m) c[k] = m[k]; return c; }));
+      track = TM.load('tm.track:' + trip.id, []); otherRoutes = o.routes || []; source = 'phone';
+    }
+    if (source === 'import') otherRoutes = imp.routes || [];
     marks.sort(function (a, b) { return a.t - b.t; });
   }
 
@@ -359,6 +372,14 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
       L.polyline(line, { color: '#e8590c', weight: 4 }).addTo(routeLayer);
       pts = pts.concat(line);
     });
+    otherRoutes.forEach(function (r, i) {
+      TM.segments(r.pts).forEach(function (seg) {
+        var line = seg.map(function (p) { return [p[1], p[2]]; });
+        L.polyline(line, { color: '#fff', weight: 6, opacity: .9 }).addTo(routeLayer);
+        L.polyline(line, { color: ROUTE_COLORS[i % ROUTE_COLORS.length], weight: 3 }).bindTooltip(r.name + '’s route', { sticky: true }).addTo(routeLayer);
+        pts = pts.concat(line);
+      });
+    });
     media.forEach(function (m) {
       if (m.lat == null) return;
       var s = isSel('media', m.id);
@@ -369,7 +390,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
     marks.forEach(function (k) {
       if (k.gps !== 'ok') return;
       var s = isSel('mark', k.id);
-      L.marker([k.lat, k.lon], { icon: pin('pin-mark', 28, String(k.n), s), title: '#' + k.n + ' ' + (k.tag || ''), zIndexOffset: s ? 1000 : 500 })
+      L.marker([k.lat, k.lon], { icon: pin('pin-mark' + (k.by ? ' pin-other' : ''), 28, String(k.n), s), title: (k.by ? k.by + ' ' : '') + '#' + k.n + ' ' + (k.tag || ''), zIndexOffset: s ? 1000 : 500 })
         .on('click', function () { select('mark', k.id, false); }).addTo(pinLayer);
       pts.push([k.lat, k.lon]);
     });
@@ -431,9 +452,9 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
       if (!k) return;
       var clip = k.clip && byId(k.clip.id);
       box.appendChild(h('div', { class: 'card viewer' }, [
-        h('h2', { text: 'Mark #' + k.n + (k.tag ? ' · ' + k.tag : '') }),
+        h('h2', { text: (k.by ? k.by + ' · ' : '') + 'Mark #' + k.n + (k.tag ? ' · ' + k.tag : '') }),
         clip ? player(clip, Math.max(0, k.clip.off - LEAD_IN)) : null,
-        k.audio ? voicePlayer(k) : null,
+        k.audio && !k.by ? voicePlayer(k) : null,
         h('div', { class: 'facts' }, [
           h('b', { text: fmtLocal(k.t) }), k.note ? ' · ' + k.note : '',
           h('br'), k.gps === 'ok' ? k.lat.toFixed(5) + ', ' + k.lon.toFixed(5) : 'No location saved with this mark',
@@ -468,8 +489,8 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
   function entry(type, it) {
     var badge, title, sub = h('div', { class: 'entry-sub' });
     if (type === 'mark') {
-      badge = h('span', { class: 'badge mark', text: String(it.n) });
-      title = h('div', { class: 'entry-title' }, [h('time', { text: fmtTime(it.t) }), it.tag || 'Mark', it.note ? ' — ' + it.note : '']);
+      badge = h('span', { class: 'badge mark' + (it.by ? ' other' : ''), text: String(it.n) });
+      title = h('div', { class: 'entry-title' }, [h('time', { text: fmtTime(it.t) }), (it.by ? it.by + ' · ' : '') + (it.tag || 'Mark'), it.note ? ' — ' + it.note : '']);
       var clip = it.clip && byId(it.clip.id);
       if (clip) sub.appendChild(h('span', { class: 'clip', text: '▶ ' + fmtOffset(it.clip.off) + ' in ' + clip.name }));
       else sub.textContent = it.gps === 'ok' ? it.lat.toFixed(5) + ', ' + it.lon.toFixed(5) : 'Time only';
@@ -489,7 +510,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
     var nPhoto = media.filter(function (m) { return m.kind === 'photo'; }).length, nClip = media.length - nPhoto;
     var sm = $('summary'); sm.textContent = '';
     if (all.length || track.length) {
-      sm.appendChild(h('b', { text: marks.length + (marks.length === 1 ? ' mark' : ' marks') }));
+      sm.appendChild(h('b', { text: (source === 'phone' ? trip.name + ' · ' : '') + marks.length + (marks.length === 1 ? ' mark' : ' marks') }));
       sm.appendChild(document.createTextNode(' · ' + (track.length ? TM.fmtLength(TM.trackLength(track)) + ' of route' : 'no route') + ' · ' + nPhoto + (nPhoto === 1 ? ' photo' : ' photos') + ' · ' + nClip + (nClip === 1 ? ' clip' : ' clips') +
         (source === 'import' ? ' · from an opened GPX file ' : '')));
       if (source === 'import') sm.appendChild(h('button', { class: 'btn', type: 'button', text: 'Close GPX', onclick: function () { try { localStorage.removeItem('tm.import'); } catch (e) {} loadData(); sel = null; needFit = true; place(); render(); } }));
@@ -580,7 +601,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
       var data = TM.parseGpx(text);
       if (!data.marks.length && !data.track.length) { say('That GPX has no timed points or pins in it.'); return; }
       var kept = TM.save('tm.import', data);
-      marks = data.marks; track = data.track; source = 'import'; sel = null; needFit = true;
+      marks = data.marks; track = data.track; otherRoutes = data.routes || []; source = 'import'; sel = null; needFit = true;
       place(); render();
       say('Opened ' + file.name + ': ' + marks.length + ' marks, ' + track.length + ' route points.' + (kept ? '' : ' It is too large to remember, so open it again next time.'));
     }).catch(function () { say(file.name + ' is not a GPX file this page can read.'); });
@@ -620,9 +641,19 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
     TM.sendFile(name, text, type).then(say);
   }
   $('expSheet').addEventListener('click', function () { exportAs('trip-clip-sheet-' + TM.stamp() + '.csv', clipSheet(), 'text/csv'); });
-  $('expKml').addEventListener('click', function () { exportAs('trip-' + TM.stamp() + '.kml', TM.toKml(marks, track, extras()), 'application/vnd.google-earth.kml+xml'); });
-  $('expGpx').addEventListener('click', function () { exportAs('trip-' + TM.stamp() + '.gpx', TM.toGpx(marks, track, extras()), 'application/gpx+xml'); });
+  $('expKml').addEventListener('click', function () { exportAs('trip-' + TM.stamp() + '.kml', TM.toKml(marks, track, extras(), otherRoutes, source === 'phone' ? trip.name : null), 'application/vnd.google-earth.kml+xml'); });
+  $('expGpx').addEventListener('click', function () { exportAs('trip-' + TM.stamp() + '.gpx', TM.toGpx(marks, track, extras(), otherRoutes), 'application/gpx+xml'); });
 
+  // Shared trip: other people's marks and routes arrive live and are redrawn.
+  var redraw = 0;
+  Sync.init(function (kind, data) {
+    var KM = 'tm.marks:' + trip.id, KT = 'tm.track:' + trip.id;
+    if (kind === 'restoreMarks') TM.save(KM, TM.load(KM, []).concat(data).sort(function (a, b) { return a.t - b.t; }));
+    if (kind === 'restoreTrack') TM.save(KT, data);
+    if (source !== 'phone' || kind === 'status' || kind === 'auth' || redraw) return;
+    redraw = setTimeout(function () { redraw = 0; loadData(); place(); render(); }, 300);
+  });
+  Sync.attach(trip, function () { return { marks: TM.load('tm.marks:' + trip.id, []), track: TM.load('tm.track:' + trip.id, []) }; });
   loadData(); place(); render();
   window.addEventListener('resize', function () { map.invalidateSize(); });
   window.__tm = { parseMp4: parseMp4, media: function () { return media; }, marks: function () { return marks; } };   // for testing

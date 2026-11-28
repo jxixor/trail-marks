@@ -95,6 +95,19 @@ button { cursor: pointer; touch-action: manipulation; }
 .chip[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
 
 /* Toolbar + panels */
+.tripbar { width: 100%; text-align: left; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }
+.tripbar[aria-expanded="true"] { border-color: var(--ink); }
+.tripbar-name { font-weight: 700; font-size: 1.05rem; overflow-wrap: anywhere; }
+.tripbar-name::after { content: " ▾"; color: var(--muted); font-weight: 400; }
+.tripbar-status { font-size: .86rem; color: var(--muted); }
+.tripbar[data-code="ok"] .tripbar-status { color: var(--good); }
+.tripbar[data-code="pending"] .tripbar-status, .tripbar[data-code="offline"] .tripbar-status { color: var(--warn); }
+.tripbar[data-code="error"] .tripbar-status { color: var(--bad); }
+#mark:disabled { opacity: .45; }
+.who { flex: 1 1 100%; font-size: .92rem; overflow-wrap: anywhere; }
+.members { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: .92rem; color: var(--muted); }
+.members b { color: var(--ink); }
+.by { color: var(--blaze); }
 .route { display: flex; align-items: center; gap: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
 .route-text { flex: 1; min-width: 0; font-size: .9rem; color: var(--muted); }
 .route-text b { display: block; color: var(--ink); font-size: 1rem; font-variant-numeric: tabular-nums; }
@@ -151,6 +164,10 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     <div class="coords" id="coords" style="flex-basis:100%">—<small id="coordsSub">Allow location when asked. GPS works without cell signal.</small></div>
   </section>
 
+  <section class="panel" id="joinPanel" hidden></section>
+  <button class="tripbar" type="button" id="tripBtn" aria-expanded="false"><span class="tripbar-name" id="tripName"></span><span class="tripbar-status" id="tripStatus"></span></button>
+  <section class="panel" id="tripPanel" hidden></section>
+
   <div class="mark-wrap">
     <button id="mark" type="button" aria-label="Mark this moment">MARK<small id="markSub">time + location</small></button>
   </div>
@@ -194,14 +211,14 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
 
   <section class="panel" id="exportPanel" hidden>
     <h2>Export marks and route</h2>
-    <p>Everything lives only on this phone. Export after each trip so you have a copy. GPX opens in the Trip map on a computer; KML opens in Google Earth.</p>
+    <p>Exports cover the whole trip, including other people's marks and routes when it is shared. Export after each trip so you have a copy. GPX opens in the Trip map on a computer; KML opens in Google Earth.</p>
     <div class="row">
       <button class="btn solid" type="button" id="expGpx">GPX (trip map)</button>
       <button class="btn solid" type="button" id="expKml">KML (Google Earth)</button>
       <button class="btn" type="button" id="expCsv">CSV (spreadsheet)</button>
       <button class="btn" type="button" id="expCopy">Copy as text</button>
     </div>
-    <div class="row"><button class="btn danger" type="button" id="clearAll">Delete all marks and route</button></div>
+    <div class="row"><button class="btn danger" type="button" id="clearAll">Delete all my marks and route</button></div>
     <div class="msg" id="expMsg" role="status"></div>
   </section>
 
@@ -215,6 +232,10 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
 </button>
 
 <script src="shared.js"></script>
+<script src="vendor/firebase-app-compat.js"></script>
+<script src="vendor/firebase-auth-compat.js"></script>
+<script src="vendor/firebase-firestore-compat.js"></script>
+<script src="sync.js"></script>
 <script>
 (function () {
   'use strict';
@@ -229,9 +250,12 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   function save(key, value) {
     try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch (e) { return false; }
   }
-  var marks = load('tm.marks', []);
-  var cfg = load('tm.cfg', { next: 1, clipStart: '', clipAdjust: 0 });
-  var track = load('tm.track', []);
+  var trip = TM.trips.cur(), KM = 'tm.marks:' + trip.id, KT = 'tm.track:' + trip.id, KS = 'tm.st:' + trip.id;
+  var marks = load(KM, []);
+  var st = load(KS, { next: 1 });
+  var cfg = load('tm.cfg', { clipStart: '', clipAdjust: 0 });
+  var track = load(KT, []);
+  function saveMarks() { var ok = save(KM, marks); Sync.touch(); return ok; }
   var lastFix = null, openId = null, justId = null, unsaved = 0, trackFull = false;
   var useFeet = /^en-US/i.test(navigator.language || '');
 
@@ -276,7 +300,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     lastFix = { ts: Date.now(), lat: c.latitude, lon: c.longitude, acc: c.accuracy, alt: c.altitude, spd: c.speed, hdg: c.heading };
     var changed = false;
     marks.forEach(function (m) { if (m.gps === 'wait') { applyFix(m, lastFix); changed = true; } });
-    if (changed) { save('tm.marks', marks); render(); }
+    if (changed) { saveMarks(); render(); }
     recordPoint(lastFix);
     showGps();
   }
@@ -288,10 +312,10 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     var last = track[track.length - 1];
     if (last && (fix.ts - last[0] < 2000 || TM.dist(last[1], last[2], fix.lat, fix.lon) < 10)) return;
     track.push([fix.ts, +fix.lat.toFixed(5), +fix.lon.toFixed(5), fix.alt == null ? null : Math.round(fix.alt)]);
-    if (++unsaved >= 10) saveTrack();
+    if (++unsaved >= 5) saveTrack();
     showRoute();
   }
-  function saveTrack() { if (!unsaved) return; unsaved = 0; trackFull = !save('tm.track', track); showRoute(); }
+  function saveTrack() { if (!unsaved) return; unsaved = 0; trackFull = !save(KT, track); Sync.touch(); showRoute(); }
   function showRoute() {
     var on = !!cfg.rec, len = track.length ? TM.fmtLength(TM.trackLength(track)) + ' · ' + track.length + ' points' : '';
     $('route').dataset.on = String(on);
@@ -328,16 +352,17 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   function expirePending() {
     var changed = false, now = Date.now();
     marks.forEach(function (m) { if (m.gps === 'wait' && now - m.t > WAIT_MS) { m.gps = 'none'; changed = true; } });
-    if (changed) { save('tm.marks', marks); render(); }
+    if (changed) { saveMarks(); render(); }
   }
 
   /* ---------- Marking ---------- */
   function addMark() {
-    var m = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), n: cfg.next++, t: Date.now(), tag: '', note: '', gps: 'wait' };
+    if (trip.closed) return;
+    var m = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), n: st.next++, t: Date.now(), tag: '', note: '', gps: 'wait' };
     if (lastFix && m.t - lastFix.ts < FRESH_MS) applyFix(m, lastFix);
     else if (gpsDenied || !('geolocation' in navigator)) m.gps = 'none';
     marks.push(m);
-    var ok = save('tm.marks', marks); save('tm.cfg', cfg);
+    var ok = saveMarks(); save(KS, st);
     if (navigator.vibrate) navigator.vibrate(60);
     var b = $('mark'); b.classList.add('hit'); setTimeout(function () { b.classList.remove('hit'); }, 150);
     $('markSub').textContent = ok ? '#' + m.n + ' saved ' + fmtTime(m.t) : 'Storage full — export and clear';
@@ -406,7 +431,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
       if (text) { m.heard = text; m.note = m.note ? m.note + ' — ' + text : text; }
       var blob = v.chunks.length ? new Blob(v.chunks, { type: (v.rec.mimeType || 'audio/webm').split(';')[0] }) : null;
       (blob ? TM.audioPut(m.id, blob).then(function () { m.audio = blob.type; }, function () { m.audioLost = true; }) : Promise.resolve()).then(function () {
-        save('tm.marks', marks); render();
+        saveMarks(); render();
       });
     }, 900);
   }
@@ -442,7 +467,158 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   }
   function dropAudio(id) { if (audioUrls[id]) { URL.revokeObjectURL(audioUrls[id]); delete audioUrls[id]; } TM.audioDel(id); }
 
-  function setTag(m, tag) { m.tag = m.tag === tag ? '' : tag; save('tm.marks', marks); render(); }
+
+  /* ---------- Trips, sign-in and sharing ---------- */
+  var tripMsg = '', joinId = Sync.parseInvite(location.search), joinInfo = null, joinMsg = '';
+  function ownData() { return { marks: marks, track: track }; }
+  function allMarks() {
+    var others = Sync.state.others.marks.map(function (o) { var c = { other: true }; for (var k in o) c[k] = o[k]; return c; });
+    return marks.concat(others).sort(function (a, b) { return a.t - b.t; });
+  }
+  function slug() { return (trip.name || 'trip').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'trip'; }
+  function goHome() { location.href = location.pathname; }
+  function openTrip(id) { saveTrack(); TM.trips.setCur(id); goHome(); }
+  function say(text) { tripMsg = text || ''; renderTrip(); }
+  function btn(text, cls, fn) { return h('button', { class: 'btn' + (cls ? ' ' + cls : ''), type: 'button', text: text, onclick: fn }); }
+  function para(text) { return h('p', { text: text }); }
+  function doSignIn(after) {
+    Sync.signIn().then(function () { if (after) after(); }, function (e) { tripMsg = joinMsg = e.message; renderTrip(); renderJoin(); });
+  }
+  function renderTrip() {
+    trip = TM.trips.cur();
+    var S = Sync.state, s = Sync.status(), shared = !!trip.cloudId, mine = !shared || (S.user && trip.ownerId === S.user.uid);
+    $('tripName').textContent = trip.name + (trip.closed ? ' (closed)' : '');
+    $('tripStatus').textContent = s.text; $('tripBtn').dataset.code = s.code;
+    $('mark').disabled = !!trip.closed;
+    if (trip.closed) $('markSub').textContent = 'this trip is closed';
+    var p = $('tripPanel');
+    if (p.hidden) return;
+    var keep = {}, focusId = document.activeElement && document.activeElement.id;
+    ['tripRename', 'newTripName', 'joinCode'].forEach(function (id) { if ($(id)) keep[id] = $(id).value; });
+    p.textContent = '';
+    function field(id, label, value, placeholder) {
+      var input = h('input', { id: id, type: 'text', maxlength: '80', placeholder: placeholder || '', autocomplete: 'off' });
+      input.value = keep[id] != null ? keep[id] : (value || '');
+      return h('label', { class: 'field', for: id }, [h('span', { text: label }), input]);
+    }
+    p.appendChild(h('h2', { text: trip.name }));
+    p.appendChild(para(s.text + '.'));
+
+    // Account
+    if (!S.ready) p.appendChild(para('Sharing is not available right now. Open the app once with signal to turn it on.'));
+    else if (S.user) p.appendChild(h('div', { class: 'row' }, [h('span', { class: 'who', text: 'Signed in as ' + S.user.name + (S.user.email ? ' (' + S.user.email + ')' : '') }), btn('Sign out', '', function () { Sync.signOut(); })]));
+    else p.appendChild(h('div', { class: 'row' }, [btn('Sign in with Google', 'solid', function () { doSignIn(); })]));
+
+    // Sharing
+    if (!shared) {
+      p.appendChild(para('Share this trip to invite other people. Everyone\'s marks, notes and routes then show up together.'));
+      var share = btn('Share this trip', 'solid', function () {
+        say('Sharing…');
+        Sync.shareTrip(trip).then(function () { trip = TM.trips.cur(); Sync.attach(trip, ownData); say('Shared. Send the invite link to the people coming along.'); }, function (e) { say(e.message); });
+      });
+      share.disabled = !S.user;
+      p.appendChild(h('div', { class: 'row' }, [share]));
+      if (S.ready && !S.user) p.appendChild(para('Sign in with Google first.'));
+    } else {
+      var url = Sync.inviteUrl(trip), link = h('input', { id: 'inviteLink', type: 'text', readonly: '', 'aria-label': 'Invite link' });
+      link.value = url;
+      link.addEventListener('focus', function () { link.select(); });
+      p.appendChild(h('label', { class: 'field', for: 'inviteLink' }, [h('span', { text: 'Invite link' }), link]));
+      p.appendChild(h('div', { class: 'row' }, [
+        btn('Copy invite link', 'solid', function () { copyText(url).then(function (ok) { say(ok ? 'Invite link copied.' : 'Copy failed. Press and hold the link to copy it.'); }); }),
+        navigator.share ? btn('Send invite', '', function () { navigator.share({ title: trip.name, text: 'Join my trip "' + trip.name + '" in Trail Marks', url: url }).catch(function () {}); }) : null
+      ]));
+      p.appendChild(para('People open the link, sign in with Google and join. On an iPhone they can then add the app to their home screen, open it, and paste the same link under Join a trip.'));
+      if (S.members.length) {
+        var counts = {};
+        Sync.state.others.marks.forEach(function (m) { counts[m.uid] = (counts[m.uid] || 0) + 1; });
+        p.appendChild(h('ul', { class: 'members' }, S.members.map(function (m) {
+          var n = m.me ? marks.length : (counts[m.uid] || 0);
+          return h('li', {}, [h('b', { text: m.name + (m.me ? ' (you)' : '') }), h('span', { text: (m.owner ? ' · organizer' : '') + ' · ' + n + (n === 1 ? ' mark' : ' marks') })]);
+        })));
+      }
+    }
+
+    // Rename, close
+    if (mine && !trip.closed) {
+      p.appendChild(field('tripRename', 'Trip name', trip.name));
+      p.appendChild(h('div', { class: 'row' }, [btn('Save name', '', function () {
+        var name = $('tripRename').value.trim();
+        if (!name || name === trip.name) return;
+        var done = function () { TM.trips.update(trip.id, { name: name }); delete keep.tripRename; say('Renamed.'); };
+        if (shared) Sync.updateTrip({ name: name }).then(done, function (e) { say(e.message); }); else done();
+      })]));
+    }
+    if (mine) {
+      var closing = !trip.closed;
+      p.appendChild(para(closing ? 'Close the trip when it is over. Nobody can add to a closed trip; everyone keeps what is in it.' : 'This trip is closed. Reopen it to add more.'));
+      p.appendChild(h('div', { class: 'row' }, [btn(closing ? 'Close trip' : 'Reopen trip', closing ? 'danger' : '', function (e) {
+        var b = e.currentTarget;
+        if (closing && !b.dataset.armed) { b.dataset.armed = '1'; b.textContent = 'Tap again to close the trip'; setTimeout(function () { delete b.dataset.armed; b.textContent = 'Close trip'; }, 4000); return; }
+        saveTrack(); Sync.touch(true);
+        var done = function () { TM.trips.update(trip.id, { closed: closing }); stopVoice(); say(closing ? 'Trip closed.' : 'Trip reopened.'); render(); };
+        if (shared) Sync.updateTrip({ closed: closing, closedAt: closing ? Date.now() : null }).then(done, function (er) { say(er.message); }); else done();
+      })]));
+    } else if (trip.closed) p.appendChild(para('The organizer closed this trip. Everything in it stays here for you.'));
+
+    // Other trips
+    var rest = TM.trips.all().filter(function (t) { return t.id !== trip.id; });
+    p.appendChild(h('h2', { text: 'Other trips' }));
+    if (rest.length) p.appendChild(h('div', { class: 'row' }, rest.map(function (t) { return btn('Open ' + t.name + (t.closed ? ' (closed)' : ''), '', function () { openTrip(t.id); }); })));
+    p.appendChild(field('newTripName', 'Start a new trip', '', 'Trip name, for example Moab 2026'));
+    p.appendChild(h('div', { class: 'row' }, [btn('Create trip', '', function () {
+      var name = $('newTripName').value.trim();
+      if (!name) { say('Give the trip a name first.'); return; }
+      openTrip(TM.trips.add({ name: name }).id);
+    })]));
+    p.appendChild(field('joinCode', 'Join a trip', '', 'Paste the invite link'));
+    p.appendChild(h('div', { class: 'row' }, [btn('Join trip', '', function () {
+      var id = Sync.parseInvite($('joinCode').value);
+      if (!id) { say('That does not look like an invite link.'); return; }
+      say('Joining…');
+      Sync.join(id).then(function (t) { openTrip(t.id); }, function (e) { say(e.message); });
+    })]));
+    p.appendChild(h('div', { class: 'msg', role: 'status', text: tripMsg }));
+    if (focusId && $(focusId)) $(focusId).focus();
+  }
+  // Shown when the app is opened from an invite link.
+  function renderJoin() {
+    var p = $('joinPanel');
+    if (!joinId) { p.hidden = true; return; }
+    var S = Sync.state, here = TM.trips.byCloud(joinId);
+    if (here) { if (here.id !== trip.id) { openTrip(here.id); } else { history.replaceState(null, '', location.pathname); joinId = null; p.hidden = true; } return; }
+    p.hidden = false; p.textContent = '';
+    p.appendChild(h('h2', { text: joinInfo ? 'Join “' + joinInfo.name + '”?' : 'You are invited to a trip' }));
+    if (!S.ready) p.appendChild(para('Joining needs a connection. Open this link again when you have signal.'));
+    else if (!S.user) {
+      p.appendChild(para('Sign in with Google to see the trip and join it. Your marks, notes and route will be shared with the other people on the trip.'));
+      p.appendChild(h('div', { class: 'row' }, [btn('Sign in with Google', 'solid', function () { doSignIn(); })]));
+    } else if (!joinInfo) {
+      p.appendChild(para(joinMsg || 'Looking up the trip…'));
+      if (!joinMsg) Sync.peek(joinId).then(function (info) { joinInfo = info; renderJoin(); }, function (e) { joinMsg = e.message; renderJoin(); });
+    } else {
+      p.appendChild(para('Organized by ' + joinInfo.ownerName + ' · ' + joinInfo.count + (joinInfo.count === 1 ? ' person' : ' people') + ' so far. Your marks, notes and route on this trip will be visible to them.'));
+      p.appendChild(h('div', { class: 'row' }, [
+        btn('Join trip', 'solid', function () { joinMsg = 'Joining…'; Sync.join(joinId).then(function (t) { openTrip(t.id); }, function (e) { joinMsg = e.message; renderJoin(); }); }),
+        btn('Not now', '', function () { joinId = null; history.replaceState(null, '', location.pathname); renderJoin(); })
+      ]));
+      p.appendChild(para('Using the home-screen app on an iPhone? It does not see links opened in Safari. Open the app, tap the trip name, and paste this invite link under Join a trip.'));
+    }
+    if (joinMsg && (joinInfo || !S.user)) p.appendChild(h('div', { class: 'msg', role: 'status', text: joinMsg }));
+  }
+  function onSync(kind, data) {
+    if (kind === 'restoreMarks') {
+      data.forEach(function (m) { marks.push(m); st.next = Math.max(st.next, m.n + 1); });
+      marks.sort(function (a, b) { return a.t - b.t; });
+      save(KM, marks); save(KS, st);
+    }
+    if (kind === 'restoreTrack') { track = data; save(KT, track); showRoute(); }
+    if (kind === 'auth') { joinMsg = ''; tripMsg = ''; }
+    renderTrip(); renderJoin();
+    if (kind !== 'status') render();
+  }
+
+  function setTag(m, tag) { m.tag = m.tag === tag ? '' : tag; saveMarks(); render(); }
   function chipRow(m) {
     return h('div', { class: 'chips' }, TAGS.map(function (tag) {
       return h('button', { class: 'chip', type: 'button', 'aria-pressed': String(m.tag === tag), text: tag, onclick: function () { setTag(m, tag); } });
@@ -455,16 +631,24 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     return /iPhone|iPad|Macintosh/.test(navigator.userAgent) ? 'https://maps.apple.com/?ll=' + q + '&q=Mark%20' + m.n : 'https://www.google.com/maps?q=' + q;
   }
   function itemBody(m) {
+    if (m.other) {
+      var copyO = h('button', { class: 'btn', type: 'button', text: 'Copy coordinates' });
+      copyO.addEventListener('click', function () { copyText(m.lat.toFixed(6) + ', ' + m.lon.toFixed(6)).then(function (ok) { copyO.textContent = ok ? 'Copied' : 'Copy failed'; }); });
+      return h('div', { class: 'item-body' }, [
+        h('div', { class: 'heard has', text: (m.note || 'No note') + (m.audio ? ' (voice note audio is on ' + m.by + '\'s phone)' : '') }),
+        m.gps === 'ok' ? h('div', { class: 'row' }, [h('a', { class: 'btn', href: mapsUrl(m), target: '_blank', rel: 'noopener', text: 'Open in maps' }), copyO]) : null
+      ]);
+    }
     var note = h('input', { class: 'note-input', id: 'note-' + m.id, type: 'text', placeholder: 'Add a note (what happened?)', 'aria-label': 'Note for mark ' + m.n });
     note.value = m.note;
-    note.addEventListener('change', function () { m.note = note.value.trim(); save('tm.marks', marks); render(); });
+    note.addEventListener('change', function () { m.note = note.value.trim(); saveMarks(); render(); });
     var copy = h('button', { class: 'btn', type: 'button', text: 'Copy coordinates' });
     copy.addEventListener('click', function () {
       copyText(m.lat.toFixed(6) + ', ' + m.lon.toFixed(6)).then(function (ok) { copy.textContent = ok ? 'Copied' : 'Copy failed'; });
     });
     var del = h('button', { class: 'btn danger', type: 'button', text: 'Delete' });
     del.addEventListener('click', function () {
-      if (del.dataset.armed) { if (voice && voice.m === m) stopVoice(); dropAudio(m.id); marks = marks.filter(function (x) { return x.id !== m.id; }); save('tm.marks', marks); openId = null; render(); }
+      if (del.dataset.armed) { if (voice && voice.m === m) stopVoice(); dropAudio(m.id); marks = marks.filter(function (x) { return x.id !== m.id; }); saveMarks(); openId = null; render(); }
       else { del.dataset.armed = '1'; del.textContent = 'Tap again to delete'; setTimeout(function () { delete del.dataset.armed; del.textContent = 'Delete'; }, 3000); }
     });
     var hasFix = m.gps === 'ok';
@@ -483,10 +667,11 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   function item(m) {
     var off = clipOffset(m), loc;
     if (m.gps === 'ok') {
-      loc = fmtCoord(m) + ' · ±' + fmtDist(m.acc) + (m.alt != null ? ' · ' + fmtDist(m.alt) + ' elev' : '');
+      loc = fmtCoord(m) + (m.acc != null ? ' · ±' + fmtDist(m.acc) : '') + (m.alt != null ? ' · ' + fmtDist(m.alt) + ' elev' : '');
     } else loc = m.gps === 'wait' ? 'Waiting for GPS fix…' : 'No location (time only)';
     if (m.audio) loc += ' · voice note';
     var meta = h('div', { class: 'meta' }, [
+      m.other ? h('b', { class: 'by', text: m.by + ' · ' }) : null,
       m.tag ? h('b', { text: m.tag + ' · ' }) : null,
       m.note ? h('b', { text: m.note + ' · ' }) : null,
       document.createTextNode(loc)
@@ -503,14 +688,15 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   function render() {
     var wrap = $('logWrap'), focusId = document.activeElement && document.activeElement.id;
     wrap.textContent = '';
-    if (!marks.length) {
+    var everyone = allMarks();
+    if (!everyone.length) {
       wrap.appendChild(h('div', { class: 'empty' }, [
         h('b', { text: 'No marks yet' }),
         document.createTextNode('Tap MARK when something happens. Each mark saves the exact time and your GPS position so you can find the moment in your footage later.')
       ]));
     }
     var day = null, list = null;
-    marks.slice().reverse().forEach(function (m) {
+    everyone.reverse().forEach(function (m) {
       var d = fmtDay(m.t);
       if (d !== day) { day = d; wrap.appendChild(h('h2', { class: 'day', text: d })); list = h('ul', { class: 'log' }); wrap.appendChild(list); }
       list.appendChild(item(m));
@@ -529,7 +715,8 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   document.querySelectorAll('.tool[data-panel]').forEach(function (btn) {
     btn.addEventListener('click', function () {
       var target = $(btn.dataset.panel), show = target.hidden;
-      document.querySelectorAll('.panel').forEach(function (p) { p.hidden = true; });
+      document.querySelectorAll('.panel:not(#joinPanel)').forEach(function (p) { p.hidden = true; });
+      $('tripBtn').setAttribute('aria-expanded', 'false');
       document.querySelectorAll('.tool[data-panel]').forEach(function (b) { b.setAttribute('aria-expanded', 'false'); });
       target.hidden = !show; btn.setAttribute('aria-expanded', String(show));
     });
@@ -544,19 +731,19 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   /* ---------- Export ---------- */
   function csvCell(v) { v = v == null ? '' : String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
   function toCsv() {
-    var rows = [['mark', 'local_time', 'utc_time', 'latitude', 'longitude', 'accuracy_m', 'elevation_m', 'speed_mps', 'heading_deg', 'tag', 'note', 'clip_offset']];
-    marks.forEach(function (m) {
+    var rows = [['by', 'mark', 'local_time', 'utc_time', 'latitude', 'longitude', 'accuracy_m', 'elevation_m', 'speed_mps', 'heading_deg', 'tag', 'note', 'clip_offset']];
+    allMarks().forEach(function (m) {
       var ok = m.gps === 'ok', off = clipOffset(m), r = function (v, d) { return v == null ? '' : v.toFixed(d); };
-      rows.push([m.n, fmtLocal(m.t), new Date(m.t).toISOString(), ok ? m.lat.toFixed(6) : '', ok ? m.lon.toFixed(6) : '',
+      rows.push([m.other ? m.by : 'me', m.n, fmtLocal(m.t), new Date(m.t).toISOString(), ok ? m.lat.toFixed(6) : '', ok ? m.lon.toFixed(6) : '',
         ok ? r(m.acc, 0) : '', ok ? r(m.alt, 0) : '', ok ? r(m.spd, 1) : '', ok ? r(m.hdg, 0) : '', m.tag, m.note, off == null ? '' : fmtOffset(off)]);
     });
     return rows.map(function (r) { return r.map(csvCell).join(','); }).join('\r\n') + '\r\n';
   }
-  function toGpx() { return TM.toGpx(marks, track); }
+  function toGpx() { return TM.toGpx(allMarks(), track, null, Sync.state.others.routes); }
   function toText() {
-    return marks.map(function (m) {
+    return allMarks().map(function (m) {
       var off = clipOffset(m);
-      return '#' + m.n + '  ' + fmtLocal(m.t) + (off == null ? '' : '  [' + fmtOffset(off) + ' into clip]') +
+      return (m.other ? m.by + ' ' : '') + '#' + m.n + '  ' + fmtLocal(m.t) + (off == null ? '' : '  [' + fmtOffset(off) + ' into clip]') +
         (m.gps === 'ok' ? '  ' + m.lat.toFixed(6) + ', ' + m.lon.toFixed(6) : '  (no location)') +
         (m.tag ? '  ' + m.tag : '') + (m.note ? '  — ' + m.note : '');
     }).join('\n');
@@ -568,7 +755,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   function stamp() { var d = new Date(); return d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()); }
   function sendFile(name, text, type) {
     var msg = $('expMsg');
-    if (!marks.length && !track.length) { msg.textContent = 'Nothing to export yet.'; return; }
+    if (!allMarks().length && !track.length) { msg.textContent = 'Nothing to export yet.'; return; }
     var file = null;
     try { file = new File([text], name, { type: type }); } catch (e) {}
     if (file && navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -580,23 +767,23 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
     msg.textContent = 'Saved ' + name + ' to your downloads.';
   }
-  $('expCsv').addEventListener('click', function () { sendFile('trail-marks-' + stamp() + '.csv', toCsv(), 'text/csv'); });
-  $('expGpx').addEventListener('click', function () { saveTrack(); sendFile('trail-marks-' + stamp() + '.gpx', toGpx(), 'application/gpx+xml'); });
-  $('expKml').addEventListener('click', function () { saveTrack(); sendFile('trail-marks-' + stamp() + '.kml', TM.toKml(marks, track), 'application/vnd.google-earth.kml+xml'); });
+  $('expCsv').addEventListener('click', function () { sendFile(slug() + '-' + stamp() + '.csv', toCsv(), 'text/csv'); });
+  $('expGpx').addEventListener('click', function () { saveTrack(); sendFile(slug() + '-' + stamp() + '.gpx', toGpx(), 'application/gpx+xml'); });
+  $('expKml').addEventListener('click', function () { saveTrack(); sendFile(slug() + '-' + stamp() + '.kml', TM.toKml(allMarks(), track, null, Sync.state.others.routes, trip.name), 'application/vnd.google-earth.kml+xml'); });
   $('expCopy').addEventListener('click', function () {
-    if (!marks.length) { $('expMsg').textContent = 'Nothing to copy yet.'; return; }
-    copyText(toText()).then(function (ok) { $('expMsg').textContent = ok ? 'Copied ' + marks.length + ' marks.' : 'Copy failed. Use CSV instead.'; });
+    if (!allMarks().length) { $('expMsg').textContent = 'Nothing to copy yet.'; return; }
+    copyText(toText()).then(function (ok) { $('expMsg').textContent = ok ? 'Copied ' + allMarks().length + ' marks.' : 'Copy failed. Use CSV instead.'; });
   });
   $('clearAll').addEventListener('click', function () {
     var b = $('clearAll');
     if (b.dataset.armed) {
-      stopVoice(); TM.audioClear(); audioUrls = {};
-      marks = []; track = []; unsaved = 0; trackFull = false; cfg.next = 1; justId = openId = null;
-      save('tm.marks', marks); save('tm.track', track); save('tm.cfg', cfg);
-      delete b.dataset.armed; b.textContent = 'Delete all marks and route'; $('expMsg').textContent = 'All marks and the route deleted.'; render(); showRoute();
+      stopVoice(); marks.forEach(function (m) { dropAudio(m.id); });
+      marks = []; track = []; unsaved = 0; trackFull = false; st.next = 1; justId = openId = null;
+      saveMarks(); save(KT, track); save(KS, st); Sync.touch(true);
+      delete b.dataset.armed; b.textContent = 'Delete all my marks and route'; $('expMsg').textContent = 'All marks and the route deleted.'; render(); showRoute();
     } else {
       b.dataset.armed = '1'; b.textContent = 'Tap again to delete ' + marks.length + ' marks and the route';
-      setTimeout(function () { delete b.dataset.armed; b.textContent = 'Delete all marks and route'; }, 4000);
+      setTimeout(function () { delete b.dataset.armed; b.textContent = 'Delete all my marks and route'; }, 4000);
     }
   });
 
@@ -617,11 +804,21 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   /* ---------- Boot ---------- */
   $('mark').addEventListener('click', addMark);
   $('routeBtn').addEventListener('click', function () { cfg.rec = !cfg.rec; save('tm.cfg', cfg); saveTrack(); showRoute(); if (cfg.rec && lastFix) recordPoint(lastFix); });
-  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') saveTrack(); });
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') { saveTrack(); Sync.touch(true); } });
   window.addEventListener('pagehide', saveTrack);
   $('voiceStop').addEventListener('click', function () { stopVoice(); });
   $('voiceBtn').addEventListener('click', function () { cfg.voice = !cfg.voice; save('tm.cfg', cfg); if (!cfg.voice) stopVoice(); micBlocked = false; showVoiceRow(); showVoice(); });
-  render(); showRoute(); showVoiceRow(); startGps();
+  $('tripBtn').addEventListener('click', function () {
+    var p = $('tripPanel'), show = p.hidden;
+    document.querySelectorAll('.panel:not(#joinPanel)').forEach(function (x) { x.hidden = true; });
+    document.querySelectorAll('.tool[data-panel]').forEach(function (b) { b.setAttribute('aria-expanded', 'false'); });
+    p.hidden = !show; $('tripBtn').setAttribute('aria-expanded', String(show)); tripMsg = ''; renderTrip();
+  });
+  window.addEventListener('online', function () { renderTrip(); Sync.touch(true); });
+  window.addEventListener('offline', renderTrip);
+  Sync.init(onSync); Sync.attach(trip, ownData);
+  window.__tm = { Sync: Sync };
+  render(); renderTrip(); renderJoin(); showRoute(); showVoiceRow(); startGps();
   setInterval(function () { expirePending(); showGps(); }, 5000);
 
   // Keep the screen awake while the app is open, where the phone allows it.

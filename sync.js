@@ -1,0 +1,284 @@
+// Shared trips: Google sign-in and live sync through Firebase.
+// Everything is saved on the phone first; this layer copies your marks and route to the shared trip
+// and brings back everyone else's. It is safe for it to be unavailable (no signal, signed out).
+//
+// Cloud layout:  trips/{tripId}                 name, ownerId, ownerName, memberIds[], members{uid:{name}}, closed
+//                trips/{tripId}/marks/{markId}  one mark, with uid + by (author name)
+//                trips/{tripId}/routes/{uid_i}  a piece of one person's route: pts = flat [t, lat, lon, alt, ...]
+var Sync = (function () {
+  'use strict';
+  var CONFIG = {
+    apiKey: 'AIzaSyBbKG77sb9SK9_0GG_QcpMYBRdOLEppE5E',
+    authDomain: 'trail-marks.firebaseapp.com',
+    projectId: 'trail-marks',
+    storageBucket: 'trail-marks.firebasestorage.app',
+    messagingSenderId: '396036949529',
+    appId: '1:396036949529:web:aba5d60d120bb4732d0c88'
+  };
+  var CHUNK = 400;                 // route points per cloud document
+  var ROUTE_EVERY_MS = 60000;      // the unfinished route piece is re-sent at most this often
+
+  var S = { ready: false, user: null, error: '', pending: 0, fromCache: true,
+    others: { marks: [], routes: [] }, members: [] };
+  var db = null, auth = null, cb = function () {}, trip = null, getOwn = null;
+  var unsub = [], pushTimer = 0, lastRoutePush = 0, cloudMine = {}, markPending = 0, routePending = 0;
+
+  function explain(e) {
+    var code = (e && e.code) || '';
+    if (/popup-closed|cancelled-popup|user-cancelled/.test(code)) return 'Sign-in was cancelled.';
+    if (/network-request-failed|unavailable/.test(code)) return 'No connection. Try again when you have signal.';
+    if (/unauthorized-domain/.test(code)) return 'This web address is not allowed to sign in yet. In Firebase: Authentication → Settings → Authorized domains → add ' + location.hostname + '.';
+    if (/operation-not-allowed/.test(code)) return 'Google sign-in is not turned on yet. In Firebase: Authentication → Sign-in method → Google → Enable.';
+    if (/permission-denied/.test(code)) return 'The shared trip refused this. The trip may be closed, or the Firebase rules are not published yet.';
+    if (/not-found/.test(code)) return 'That trip no longer exists.';
+    return (e && e.message) || 'Something went wrong.';
+  }
+  function fail(e) { S.error = explain(e); cb('status'); }
+  function withTimeout(p, ms, msg) {
+    return Promise.race([p, new Promise(function (_, rej) { setTimeout(function () { rej(new Error(msg)); }, ms); })]);
+  }
+
+  function init(onChange) {
+    cb = onChange || cb;
+    if (!window.firebase) return S;          // the libraries did not load (first visit with no signal)
+    try {
+      var emu = null;
+      try { emu = localStorage.getItem('tm.emu'); } catch (e) {}
+      var cfg = CONFIG;
+      if (emu) { cfg = JSON.parse(JSON.stringify(CONFIG)); cfg.projectId = 'demo-trail-marks'; }
+      firebase.initializeApp(cfg);
+      auth = firebase.auth(); db = firebase.firestore();
+      if (emu) { auth.useEmulator('http://127.0.0.1:9099', { disableWarnings: true }); db.useEmulator('127.0.0.1', 8080); }
+      // Keeps unsent changes on the phone across restarts and sends them when signal returns.
+      db.enablePersistence({ synchronizeTabs: true }).catch(function () {});
+      S.ready = true;
+      auth.onAuthStateChanged(function (u) {
+        S.user = u ? { uid: u.uid, name: u.displayName || (u.email || '').split('@')[0] || 'Someone', email: u.email || '' } : null;
+        S.error = '';
+        restart(); cb('auth');
+        if (u) myTrips().catch(function () {});
+      });
+      auth.getRedirectResult().catch(fail);
+    } catch (e) { S.ready = false; S.error = 'Sharing could not start on this device.'; }
+    return S;
+  }
+
+  function signIn() {
+    if (!S.ready) return Promise.reject(new Error('Sharing needs a connection the first time you open the app. Try again when you have signal.'));
+    var p = new firebase.auth.GoogleAuthProvider();
+    p.setCustomParameters({ prompt: 'select_account' });
+    return auth.signInWithPopup(p).catch(function (e) {
+      if (/popup-blocked|operation-not-supported|web-storage-unsupported/.test(e.code || '')) return auth.signInWithRedirect(p);
+      throw new Error(explain(e));
+    });
+  }
+  function signOut() { return S.ready ? auth.signOut() : Promise.resolve(); }
+  // Test hook for the local Firebase emulator only.
+  function testSignIn(name) {
+    return auth.signInWithCredential(firebase.auth.GoogleAuthProvider.credential(JSON.stringify({ sub: name, email: name + '@example.com', email_verified: true, name: name })));
+  }
+  function need() {
+    if (!S.ready) throw new Error('Sharing is not available right now. Open the app once with signal.');
+    if (!S.user) throw new Error('Sign in with Google first.');
+  }
+
+  /* ---------- Trips ---------- */
+  function shareTrip(t) {
+    try { need(); } catch (e) { return Promise.reject(e); }
+    var ref = db.collection('trips').doc(), me = S.user, members = {};
+    members[me.uid] = { name: me.name };
+    var write = ref.set({ name: t.name, ownerId: me.uid, ownerName: me.name, memberIds: [me.uid], members: members, createdAt: Date.now(), closed: !!t.closed });
+    return withTimeout(write, 15000, 'No connection. Sharing a trip needs signal.').then(function () {
+      TM.trips.update(t.id, { cloudId: ref.id, ownerId: me.uid });
+      return ref.id;
+    }, function (e) { throw new Error(explain(e)); });
+  }
+  function parseInvite(text) {
+    text = String(text || '').trim();
+    var m = /[?&]join=([A-Za-z0-9]{10,40})/.exec(text);
+    if (m) return m[1];
+    return /^[A-Za-z0-9]{10,40}$/.test(text) ? text : null;
+  }
+  function peek(cloudId) {
+    try { need(); } catch (e) { return Promise.reject(e); }
+    return withTimeout(db.collection('trips').doc(cloudId).get({ source: 'server' }), 15000, 'No connection. Joining a trip needs signal.').then(function (snap) {
+      if (!snap.exists) throw new Error('That invite does not match a trip. Check the link.');
+      var d = snap.data();
+      return { name: d.name, ownerName: d.ownerName || 'Someone', closed: !!d.closed, count: (d.memberIds || []).length, isMember: (d.memberIds || []).indexOf(S.user.uid) >= 0, ownerId: d.ownerId };
+    }, function (e) { throw new Error(explain(e)); });
+  }
+  function join(cloudId) {
+    return peek(cloudId).then(function (info) {
+      var done = Promise.resolve();
+      if (!info.isMember) {
+        if (info.closed) throw new Error('“' + info.name + '” is closed, so nobody new can join it.');
+        var upd = { memberIds: firebase.firestore.FieldValue.arrayUnion(S.user.uid) };
+        upd['members.' + S.user.uid] = { name: S.user.name };
+        done = withTimeout(db.collection('trips').doc(cloudId).update(upd), 15000, 'No connection. Joining a trip needs signal.');
+      }
+      return done.then(function () {
+        return TM.trips.byCloud(cloudId) || TM.trips.add({ name: info.name, cloudId: cloudId, ownerId: info.ownerId, closed: info.closed });
+      }, function (e) { throw new Error(explain(e)); });
+    });
+  }
+  // Brings back shared trips you belong to that are not on this phone yet (new phone, or the app was removed).
+  function myTrips() {
+    if (!S.ready || !S.user) return Promise.resolve();
+    return db.collection('trips').where('memberIds', 'array-contains', S.user.uid).get().then(function (snap) {
+      var added = 0;
+      snap.forEach(function (doc) {
+        var d = doc.data();
+        if (!TM.trips.byCloud(doc.id)) { TM.trips.add({ name: d.name, cloudId: doc.id, ownerId: d.ownerId, closed: !!d.closed }); added++; }
+      });
+      if (added) cb('trips');
+    });
+  }
+  function updateTrip(patch) {
+    if (!trip || !trip.cloudId) return Promise.resolve();
+    try { need(); } catch (e) { return Promise.reject(e); }
+    return withTimeout(db.collection('trips').doc(trip.cloudId).update(patch), 15000, 'No connection. This change needs signal.')
+      .catch(function (e) { throw new Error(explain(e)); });
+  }
+  function inviteUrl(t) { return location.origin + location.pathname.replace(/[^/]*$/, '') + '?join=' + t.cloudId; }
+
+  /* ---------- Live sync for the open trip ---------- */
+  function attach(t, ownFn) { trip = t; getOwn = ownFn; restart(); }
+  function stop() { unsub.forEach(function (u) { try { u(); } catch (e) {} }); unsub = []; }
+  function restart() {
+    stop();
+    cloudMine = {}; markPending = routePending = 0; S.pending = 0; S.members = [];
+    S.others = trip ? TM.load('tm.others:' + trip.id, { marks: [], routes: [] }) : { marks: [], routes: [] };
+    if (!S.ready || !S.user || !trip || !trip.cloudId) return;
+    var ref = db.collection('trips').doc(trip.cloudId), me = S.user.uid;
+
+    unsub.push(ref.onSnapshot(function (snap) {
+      if (!snap.exists) { if (!snap.metadata.fromCache && !snap.metadata.hasPendingWrites) { S.error = 'This shared trip was deleted by its organizer. Your own marks are still on this phone.'; cb('status'); } return; }
+      var d = snap.data();
+      if (!snap.metadata.hasPendingWrites) S.error = '';
+      trip = TM.trips.update(trip.id, { name: d.name, closed: !!d.closed, ownerId: d.ownerId }) || trip;
+      S.members = (d.memberIds || []).map(function (uid) { return { uid: uid, name: ((d.members || {})[uid] || {}).name || 'Someone', owner: uid === d.ownerId, me: uid === me }; });
+      cb('trip');
+    }, fail));
+
+    unsub.push(ref.collection('marks').onSnapshot({ includeMetadataChanges: true }, function (snap) {
+      var others = [], mine = {}, pend = 0;
+      snap.forEach(function (doc) {
+        var d = doc.data();
+        if (doc.metadata.hasPendingWrites) pend++;
+        if (d.uid === me) mine[doc.id] = d; else others.push(d);
+      });
+      others.sort(function (a, b) { return a.t - b.t; });
+      markPending = pend; S.pending = markPending + routePending; S.fromCache = snap.metadata.fromCache;
+      S.others.marks = others; cloudMine = mine;
+      restoreMine();
+      TM.save('tm.others:' + trip.id, S.others);
+      cb('others');
+    }, fail));
+
+    unsub.push(ref.collection('routes').onSnapshot({ includeMetadataChanges: true }, function (snap) {
+      var by = {}, pend = 0;
+      snap.forEach(function (doc) {
+        var d = doc.data();
+        if (doc.metadata.hasPendingWrites) pend++;
+        (by[d.uid] = by[d.uid] || []).push(d);
+      });
+      routePending = pend; S.pending = markPending + routePending;
+      var names = {}; S.members.forEach(function (m) { names[m.uid] = m.name; });
+      var routes = [];
+      Object.keys(by).forEach(function (uid) {
+        var pts = [];
+        by[uid].sort(function (a, b) { return a.i - b.i; }).forEach(function (c) {
+          for (var i = 0; i + 3 < c.pts.length; i += 4) pts.push([c.pts[i], c.pts[i + 1], c.pts[i + 2], c.pts[i + 3]]);
+        });
+        if (uid === me) {                       // your own route coming back: only used to restore an empty phone
+          var own = getOwn();
+          if (!own.track.length && pts.length && !TM.load('tm.rsent:' + trip.id, null)) {
+            TM.save('tm.rsent:' + trip.id, { n: pts.length, chunks: by[uid].length });
+            cb('restoreTrack', pts);
+          }
+        } else routes.push({ uid: uid, name: by[uid][0].by || names[uid] || 'Someone', pts: pts });
+      });
+      S.others.routes = routes;
+      TM.save('tm.others:' + trip.id, S.others);
+      cb('others');
+    }, fail));
+
+    push(true);
+  }
+  // Marks of yours that exist in the shared trip but not on this phone (and were never sent from it) are copied back.
+  function restoreMine() {
+    var own = getOwn(), have = {}, sent = TM.load('tm.sent:' + trip.id, {}), back = [];
+    own.marks.forEach(function (m) { have[m.id] = 1; });
+    Object.keys(cloudMine).forEach(function (id) {
+      if (have[id] || sent[id] != null) return;
+      var d = cloudMine[id], m = { id: id, n: d.n, t: d.t, tag: d.tag || '', note: d.note || '', gps: d.gps || 'none' };
+      if (d.gps === 'ok') { m.lat = d.lat; m.lon = d.lon; m.acc = d.acc; m.alt = d.alt == null ? null : d.alt; }
+      back.push(m); sent[id] = hash(JSON.stringify(markDoc(m)));
+    });
+    if (back.length) { TM.save('tm.sent:' + trip.id, sent); cb('restoreMarks', back); }
+  }
+
+  function hash(s) { var h = 5381; for (var i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return h; }
+  function markDoc(m) {
+    var d = { id: m.id, uid: S.user.uid, by: S.user.name, n: m.n, t: m.t, gps: m.gps || 'none', tag: m.tag || '', note: m.note || '', audio: !!m.audio };
+    if (m.gps === 'ok') {
+      d.lat = +m.lat.toFixed(6); d.lon = +m.lon.toFixed(6);
+      d.acc = m.acc == null ? null : Math.round(m.acc); d.alt = m.alt == null ? null : Math.round(m.alt);
+    }
+    return d;
+  }
+  function push(force) {
+    clearTimeout(pushTimer); pushTimer = 0;
+    if (!S.ready || !S.user || !trip || !trip.cloudId || trip.closed || !getOwn) return;
+    var own = getOwn(), ref = db.collection('trips').doc(trip.cloudId), me = S.user;
+    var sentKey = 'tm.sent:' + trip.id, sent = TM.load(sentKey, {}), ids = {}, changed = false;
+    function retry(id) { return function (e) { var s = TM.load(sentKey, {}); delete s[id]; TM.save(sentKey, s); fail(e); }; }
+
+    own.marks.forEach(function (m) {
+      ids[m.id] = 1;
+      var d = markDoc(m), hsh = hash(JSON.stringify(d));
+      if (sent[m.id] === hsh) return;
+      ref.collection('marks').doc(m.id).set(d).catch(retry(m.id));
+      sent[m.id] = hsh; changed = true;
+    });
+    Object.keys(sent).forEach(function (id) {           // deleted on this phone → delete from the shared trip
+      if (ids[id]) return;
+      ref.collection('marks').doc(id).delete().catch(fail);
+      delete sent[id]; changed = true;
+    });
+    if (changed) TM.save(sentKey, sent);
+
+    var rKey = 'tm.rsent:' + trip.id, rs = TM.load(rKey, { n: 0, chunks: 0 }), tr = own.track, now = Date.now();
+    if (tr.length !== rs.n && (force || tr.length < rs.n || tr.length - rs.n >= 25 || now - lastRoutePush > ROUTE_EVERY_MS)) {
+      var from = Math.floor(Math.min(rs.n, tr.length) / CHUNK), total = Math.ceil(tr.length / CHUNK);
+      for (var i = from; i < total; i++) {
+        var flat = [];
+        tr.slice(i * CHUNK, (i + 1) * CHUNK).forEach(function (p) { flat.push(p[0], p[1], p[2], p[3] == null ? null : p[3]); });
+        ref.collection('routes').doc(me.uid + '_' + i).set({ uid: me.uid, by: me.name, i: i, pts: flat }).catch(fail);
+      }
+      for (var j = total; j < rs.chunks; j++) ref.collection('routes').doc(me.uid + '_' + j).delete().catch(fail);
+      TM.save(rKey, { n: tr.length, chunks: total });
+      lastRoutePush = now;
+    }
+  }
+  // Call after any local change. Changes are grouped and sent a moment later; force sends the route too.
+  function touch(force) {
+    if (force) { push(true); return; }
+    if (!pushTimer) pushTimer = setTimeout(function () { push(false); }, 1500);
+  }
+  setInterval(function () { push(false); }, ROUTE_EVERY_MS);
+
+  function status() {
+    if (!trip || !trip.cloudId) return { code: 'local', text: 'Only on this phone' };
+    if (!S.ready) return { code: 'off', text: 'Shared · sync unavailable until the app is opened with signal' };
+    if (!S.user) return { code: 'out', text: 'Shared · sign in to sync' };
+    if (S.error) return { code: 'error', text: S.error };
+    if (trip.closed) return { code: 'closed', text: 'Closed · nothing more can be added' };
+    if (S.pending) return { code: 'pending', text: S.pending + (S.pending === 1 ? ' change' : ' changes') + ' waiting for signal' };
+    if (navigator.onLine === false || S.fromCache) return { code: 'offline', text: 'Offline · will sync when you have signal' };
+    return { code: 'ok', text: 'Shared · up to date' };
+  }
+
+  return { state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
+    peek: peek, join: join, myTrips: myTrips, updateTrip: updateTrip, inviteUrl: inviteUrl, attach: attach, touch: touch, status: status };
+})();
