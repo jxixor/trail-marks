@@ -197,7 +197,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     <a class="tool" href="map.html">Trip map</a>
     <button class="tool" type="button" data-panel="videoPanel" aria-expanded="false">Find in video</button>
     <button class="tool" type="button" id="slateBtn">Sync slate</button>
-    <button class="tool" type="button" data-panel="exportPanel" aria-expanded="false">Export</button>
+    <button class="tool" type="button" data-panel="exportPanel" aria-expanded="false">Export / import</button>
   </nav>
 
   <section class="panel" id="videoPanel" hidden>
@@ -214,7 +214,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   </section>
 
   <section class="panel" id="exportPanel" hidden>
-    <h2>Export marks and route</h2>
+    <h2>Export and import</h2>
     <p>Exports cover the whole trip, including other people's marks and routes when it is shared. Export after each trip so you have a copy. GPX opens in the Trip map on a computer; KML opens in Google Earth.</p>
     <div class="row">
       <button class="btn solid" type="button" id="expGpx">GPX (trip map)</button>
@@ -222,6 +222,9 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
       <button class="btn" type="button" id="expCsv">CSV (spreadsheet)</button>
       <button class="btn" type="button" id="expCopy">Copy as text</button>
     </div>
+    <p>Recorded your route with another tracking app? Import its GPX file as your route for this trip.</p>
+    <div class="row"><button class="btn" type="button" id="impRoute">Import route (GPX)</button></div>
+    <input type="file" id="impRouteFile" accept=".gpx,application/gpx+xml,text/xml,application/xml" hidden>
     <div class="row"><button class="btn danger" type="button" id="clearAll">Delete all my marks and route</button></div>
     <div class="msg" id="expMsg" role="status"></div>
   </section>
@@ -240,6 +243,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
 <script src="vendor/firebase-auth-compat.js"></script>
 <script src="vendor/firebase-firestore-compat.js"></script>
 <script src="sync.js"></script>
+<script src="drive.js"></script>
 <script>
 (function () {
   'use strict';
@@ -598,6 +602,18 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
       })]));
     } else if (trip.closed) p.appendChild(para('The organizer closed this trip. Everything in it stays here for you.'));
 
+    // Personal copy in Google Drive
+    p.appendChild(h('h2', { text: 'Your copy in Google Drive' }));
+    var dinfo = Drive.info(trip.id);
+    p.appendChild(para(dinfo && dinfo.savedAt ? 'Last saved ' + fmtLocal(dinfo.savedAt) + '. Saving again updates the same folder.'
+      : 'Saves the whole trip (map files, a spreadsheet, and your voice notes) into a folder in your own Google Drive. It stays yours after the trip is closed.'));
+    var dsave = btn(dinfo && dinfo.savedAt ? 'Update my Drive copy' : 'Save a copy to my Google Drive', 'solid', function () { saveToDrive(); });
+    dsave.disabled = !S.user || driveBusy;
+    p.appendChild(h('div', { class: 'row' }, [dsave,
+      dinfo && dinfo.folderId ? h('a', { class: 'btn', href: 'https://drive.google.com/drive/folders/' + dinfo.folderId, target: '_blank', rel: 'noopener', text: 'Open folder' }) : null]));
+    if (!S.user) p.appendChild(para('Sign in with Google first.'));
+    if (driveMsg) p.appendChild(h('div', { class: 'msg notice', role: 'status', text: driveMsg }));
+
     // Other trips
     var rest = TM.trips.all().filter(function (t) { return t.id !== trip.id; });
     p.appendChild(h('h2', { text: 'Other trips' }));
@@ -642,6 +658,53 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     }
     if (joinMsg && (joinInfo || !S.user)) p.appendChild(h('div', { class: 'msg', role: 'status', text: joinMsg }));
   }
+  var driveBusy = false, driveMsg = '';
+  function tripJson() {
+    return JSON.stringify({ app: 'Trail Marks', saved: new Date().toISOString(), trip: { name: trip.name, closed: !!trip.closed },
+      members: Sync.state.members.map(function (m) { return { name: m.name, organizer: !!m.owner }; }),
+      marks: allMarks().map(function (m) { return { by: m.other ? m.by : 'me', n: m.n, time: new Date(m.t).toISOString(), lat: m.gps === 'ok' ? m.lat : null, lon: m.gps === 'ok' ? m.lon : null, elevation_m: m.alt == null ? null : m.alt, tag: m.tag || '', note: m.note || '', voice: !!m.audio }; }),
+      route: track, other_routes: Sync.state.others.routes.map(function (r) { return { name: r.name, points: r.pts }; }) }, null, 1);
+  }
+  function saveToDrive() {
+    if (driveBusy) return;
+    var tokenP = Sync.driveToken();          // first, so the Google window opens directly from the tap
+    driveBusy = true; driveMsg = 'Asking Google for permission…'; renderTrip();
+    saveTrack();
+    var voiced = marks.filter(function (m) { return m.audio; });
+    Promise.all([tokenP, Promise.all(voiced.map(function (m) { return TM.audioGet(m.id); }))]).then(function (r) {
+      var audio = [];
+      voiced.forEach(function (m, i) { if (r[1][i]) audio.push({ id: m.id, name: 'mark-' + m.n + '-' + fmtLocal(m.t).replace(/[: ]/g, '-') + (/mp4/.test(r[1][i].type) ? '.m4a' : '.webm'), mime: r[1][i].type || 'audio/mp4', blob: r[1][i] }); });
+      var name = slug(), routes = Sync.state.others.routes;
+      return Drive.save(r[0], { key: trip.id, folderName: 'Trail Marks – ' + trip.name, audio: audio,
+        onStep: function (text) { driveMsg = text; renderTrip(); },
+        files: [
+          { name: name + '.kml', mime: 'application/vnd.google-earth.kml+xml', content: TM.toKml(allMarks(), track, null, routes, trip.name) },
+          { name: name + '.gpx', mime: 'application/gpx+xml', content: toGpx() },
+          { name: name + '.csv', mime: 'text/csv', content: toCsv() },
+          { name: name + '.json', mime: 'application/json', content: tripJson() }
+        ] });
+    }).then(function (res) {
+      driveBusy = false; driveMsg = 'Saved to your Google Drive: ' + res.files + ' files' + (res.audio ? ' and ' + res.audio + (res.audio === 1 ? ' voice note' : ' voice notes') : '') + '.'; renderTrip();
+    }, function (e) { driveBusy = false; driveMsg = e.message; renderTrip(); });
+  }
+  // Uses a route recorded by another tracking app (GPX file) as your route for this trip.
+  function importRoute(file) {
+    var msg = $('expMsg');
+    file.text().then(function (text) {
+      var data = TM.parseGpx(text), pts = data.track;
+      (data.routes || []).forEach(function (r) { pts = pts.concat(r.pts); });
+      pts.sort(function (a, b) { return a[0] - b[0]; });
+      if (pts.length < 2) { msg.textContent = 'That file has no timed route in it. Export a GPX track (not a route plan) from your tracking app.'; return; }
+      var thinned = TM.thin(pts, pts.length > 20000 ? 20 : 10), from = thinned[0][0], to = thinned[thinned.length - 1][0];
+      var kept = track.filter(function (p) { return p[0] < from || p[0] > to; });   // the file replaces anything recorded in the same period
+      var merged = kept.concat(thinned).sort(function (a, b) { return a[0] - b[0]; }), before = track;
+      track = merged; unsaved = 0;
+      if (!save(KT, track)) { track = before; save(KT, track); msg.textContent = 'That route is too large to store on this phone. Export a shorter period.'; return; }
+      var rs = load('tm.rsent:' + trip.id, { n: 0, chunks: 0 }); save('tm.rsent:' + trip.id, { n: 0, chunks: rs.chunks });   // send the whole route again
+      Sync.touch(true); showRoute();
+      msg.textContent = 'Route imported: ' + TM.fmtLength(TM.trackLength(thinned)) + ' from ' + fmtLocal(from) + ' to ' + fmtLocal(to) + '. Your route is now ' + TM.fmtLength(TM.trackLength(track)) + '.';
+    }).catch(function () { msg.textContent = file.name + ' is not a GPX file this app can read.'; });
+  }
   function onSync(kind, data) {
     if (kind === 'restoreMarks') {
       data.forEach(function (m) { marks.push(m); st.next = Math.max(st.next, m.n + 1); });
@@ -649,7 +712,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
       save(KM, marks); save(KS, st);
     }
     if (kind === 'restoreTrack') { track = data; save(KT, track); showRoute(); }
-    if (kind === 'auth') { joinMsg = ''; tripMsg = ''; }
+    if (kind === 'auth') { joinMsg = ''; tripMsg = ''; driveMsg = ''; }
     renderTrip(); renderJoin();
     if (kind !== 'status') render();
   }
@@ -844,6 +907,8 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   window.addEventListener('pagehide', saveTrack);
   $('voiceStop').addEventListener('click', function () { stopVoice(); });
   $('voiceBtn').addEventListener('click', function () { cfg.voice = !cfg.voice; save('tm.cfg', cfg); if (!cfg.voice) stopVoice(); micBlocked = false; showVoiceRow(); showVoice(); });
+  $('impRoute').addEventListener('click', function () { if (trip.closed) { $('expMsg').textContent = 'This trip is closed.'; return; } $('impRouteFile').click(); });
+  $('impRouteFile').addEventListener('change', function () { if (this.files[0]) importRoute(this.files[0]); this.value = ''; });
   $('tripBtn').addEventListener('click', function () {
     var p = $('tripPanel'), show = p.hidden;
     document.querySelectorAll('.panel:not(#joinPanel)').forEach(function (x) { x.hidden = true; });

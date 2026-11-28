@@ -78,6 +78,26 @@ var Sync = (function () {
       throw new Error(explain(e));
     });
   }
+  // Asks Google for permission to save files the app creates into this person's Drive. Must be called from a tap.
+  var driveTok = null;
+  function driveToken() {
+    if (driveTok && driveTok.exp > Date.now() && driveTok.uid === (S.user && S.user.uid)) return Promise.resolve(driveTok.value);
+    try { need(); } catch (e) { return Promise.reject(e); }
+    try { if (localStorage.getItem('tm.emu')) return Promise.resolve('test-token'); } catch (e) {}
+    var p = new firebase.auth.GoogleAuthProvider();
+    p.addScope('https://www.googleapis.com/auth/drive.file');
+    p.setCustomParameters({ login_hint: S.user.email });
+    return auth.currentUser.reauthenticateWithPopup(p).then(function (res) {
+      var token = res && res.credential && res.credential.accessToken;
+      if (!token) throw new Error('Google did not grant Drive access. Try again and allow it.');
+      driveTok = { value: token, exp: Date.now() + 50 * 60 * 1000, uid: S.user.uid };
+      return token;
+    }, function (e) {
+      if (/user-mismatch/.test(e.code || '')) throw new Error('Choose the same Google account you are signed in with (' + S.user.email + ').');
+      if (/popup-blocked/.test(e.code || '')) throw new Error('The Google window was blocked. Allow pop-ups for this app and try again.');
+      throw new Error(explain(e));
+    });
+  }
   function signOut() { return S.ready ? auth.signOut() : Promise.resolve(); }
   // Test hook for the local Firebase emulator only.
   function testSignIn(name) {
@@ -333,6 +353,6 @@ var Sync = (function () {
     return { code: 'ok', text: 'Shared · up to date' };
   }
 
-  return { invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
+  return { driveToken: driveToken, invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
     peek: peek, join: join, myTrips: myTrips, updateTrip: updateTrip, inviteUrl: inviteUrl, attach: attach, touch: touch, status: status };
 })();

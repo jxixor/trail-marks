@@ -1,6 +1,6 @@
 // Offline cache for Trail Marks. Bump VERSION when files change.
-const VERSION = 'trail-marks-v6';
-const FILES = ['./', 'index.html', 'map.html', 'shared.js', 'sync.js', 'vendor/firebase-app-compat.js', 'vendor/firebase-auth-compat.js', 'vendor/firebase-firestore-compat.js', 'vendor/leaflet.js', 'vendor/leaflet.css', 'vendor/exifr.js', 'vendor/images/layers.png', 'vendor/images/layers-2x.png', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
+const VERSION = 'trail-marks-v7';
+const FILES = ['./', 'index.html', 'map.html', 'shared.js', 'sync.js', 'drive.js', 'vendor/firebase-app-compat.js', 'vendor/firebase-auth-compat.js', 'vendor/firebase-firestore-compat.js', 'vendor/leaflet.js', 'vendor/leaflet.css', 'vendor/exifr.js', 'vendor/images/layers.png', 'vendor/images/layers-2x.png', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));

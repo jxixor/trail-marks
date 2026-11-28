@@ -207,30 +207,46 @@ var TM = (function () {
   var dbp = null;
   function db() {
     if (!dbp) dbp = new Promise(function (res, rej) {
-      var r = indexedDB.open('trail-marks', 1);
-      r.onupgradeneeded = function () { r.result.createObjectStore('audio'); };
-      r.onsuccess = function () { res(r.result); };
-      r.onerror = function () { rej(r.error); };
+      var r = indexedDB.open('trail-marks', 2);
+      r.onupgradeneeded = function () {
+        ['audio', 'media'].forEach(function (name) { if (!r.result.objectStoreNames.contains(name)) r.result.createObjectStore(name); });
+      };
+      r.onsuccess = function () { r.result.onversionchange = function () { r.result.close(); dbp = null; }; res(r.result); };
+      r.onerror = r.onblocked = function () { dbp = null; rej(r.error); };
     });
     return dbp;
   }
-  function audioOp(mode, fn) {
+  function dbOp(store, mode, fn) {
     return db().then(function (d) {
       return new Promise(function (res, rej) {
-        var tx = d.transaction('audio', mode), rq = fn(tx.objectStore('audio'));
+        var tx = d.transaction(store, mode), rq = fn(tx.objectStore(store));
         tx.oncomplete = function () { res(rq && rq.result); };
         tx.onerror = tx.onabort = function () { rej(tx.error); };
       });
     });
   }
-  function audioPut(id, blob) { return audioOp('readwrite', function (s) { return s.put(blob, id); }); }
-  function audioGet(id) { return audioOp('readonly', function (s) { return s.get(id); }).catch(function () { return null; }); }
-  function audioDel(id) { return audioOp('readwrite', function (s) { return s.delete(id); }).catch(function () {}); }
-  function audioClear() { return audioOp('readwrite', function (s) { return s.clear(); }).catch(function () {}); }
+  function audioPut(id, blob) { return dbOp('audio', 'readwrite', function (s) { return s.put(blob, id); }); }
+  function audioGet(id) { return dbOp('audio', 'readonly', function (s) { return s.get(id); }).catch(function () { return null; }); }
+  function audioDel(id) { return dbOp('audio', 'readwrite', function (s) { return s.delete(id); }).catch(function () {}); }
+  function audioClear() { return dbOp('audio', 'readwrite', function (s) { return s.clear(); }).catch(function () {}); }
+  // Photos and clips placed on the trip map are remembered here (details and a thumbnail, not the file itself).
+  function mediaPut(rec) { return dbOp('media', 'readwrite', function (s) { return s.put(rec, rec.id); }).catch(function () {}); }
+  function mediaDel(id) { return dbOp('media', 'readwrite', function (s) { return s.delete(id); }).catch(function () {}); }
+  function mediaAll() { return dbOp('media', 'readonly', function (s) { return s.getAll(); }).then(function (r) { return r || []; }, function () { return []; }); }
+
+  // Reduces a dense route (a tracker logging every second) to a point about every `gap` meters.
+  function thin(track, gap) {
+    var out = [];
+    track.forEach(function (p, i) {
+      var last = out[out.length - 1];
+      if (!last || i === track.length - 1 || p[0] - track[i - 1][0] > GAP_MS || dist(last[1], last[2], p[1], p[2]) >= gap) out.push([p[0], +p[1].toFixed(5), +p[2].toFixed(5), p[3] == null ? null : p[3]]);
+    });
+    return out;
+  }
 
   function stamp() { return fmtDate(Date.now()).replace(/-/g, ''); }
 
   return { trips: trips, load: load, save: save, pad: pad, fmtTime: fmtTime, fmtDate: fmtDate, fmtLocal: fmtLocal, fmtOffset: fmtOffset, fmtLength: fmtLength,
     dist: dist, segments: segments, trackLength: trackLength, locate: locate, toGpx: toGpx, toKml: toKml, parseGpx: parseGpx,
-    toCsvText: toCsvText, copyText: copyText, audioPut: audioPut, audioGet: audioGet, audioDel: audioDel, audioClear: audioClear, sendFile: sendFile, stamp: stamp, GAP_MS: GAP_MS };
+    toCsvText: toCsvText, copyText: copyText, mediaPut: mediaPut, mediaDel: mediaDel, mediaAll: mediaAll, thin: thin, audioPut: audioPut, audioGet: audioGet, audioDel: audioDel, audioClear: audioClear, sendFile: sendFile, stamp: stamp, GAP_MS: GAP_MS };
 })();
