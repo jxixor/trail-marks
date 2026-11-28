@@ -67,7 +67,7 @@ service cloud.firestore {
         // The organizer: rename, close or reopen, invite, remove people. Cannot hand the trip away or leave it.
         ( resource.data.ownerId == request.auth.uid
           && request.resource.data.ownerId == resource.data.ownerId
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'closed', 'closedAt', 'members', 'memberIds', 'invited'])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'closed', 'closedAt', 'members', 'memberIds', 'invited', 'driveFolder'])
           && validName(request.resource.data)
           && validLists(request.resource.data)
           && request.auth.uid in request.resource.data.memberIds )

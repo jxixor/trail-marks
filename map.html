@@ -105,6 +105,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
   <button class="btn solid" type="button" id="addBtn">Add photos &amp; videos</button>
   <button class="btn" type="button" id="gpxBtn">Open GPX</button>
   <button class="btn" type="button" id="shareBtn" hidden>Share photos</button>
+  <button class="btn" type="button" id="driveBtn" hidden>Refresh Drive photos</button>
   <button class="btn" type="button" id="playBtn">Play route</button>
   <details class="menu" id="menu">
     <summary class="btn">Export</summary>
@@ -135,6 +136,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
 <script src="vendor/firebase-auth-compat.js"></script>
 <script src="vendor/firebase-firestore-compat.js"></script>
 <script src="sync.js"></script>
+<script src="drive.js"></script>
 <script>
 (function () {
   'use strict';
@@ -196,20 +198,21 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
     return (isNaN(lat) || isNaN(lon) || (lat === 0 && lon === 0) || Math.abs(lat) > 90 || Math.abs(lon) > 180) ? null : { lat: lat, lon: lon };
   }
   // Pulls creation time, duration and (when the camera wrote one) GPS position out of an MP4 / MOV header.
-  async function parseMp4(file) {
+  function fileSrc(file) { return { size: file.size, read: function (a, b) { return file.slice(a, b).arrayBuffer(); } }; }
+  async function parseMp4(src) {
     var pos = 0, moov = null;
-    while (pos + 8 <= file.size) {
-      var hd = new DataView(await file.slice(pos, pos + 16).arrayBuffer());
+    while (pos + 8 <= src.size) {
+      var hd = new DataView(await src.read(pos, Math.min(pos + 16, src.size)));
       if (hd.byteLength < 8) break;
       var size = hd.getUint32(0), type = str(hd, 4, 4), hl = 8;
-      if (size === 1 && hd.byteLength >= 16) { size = Number(hd.getBigUint64(8)); hl = 16; } else if (size === 0) size = file.size - pos;
+      if (size === 1 && hd.byteLength >= 16) { size = Number(hd.getBigUint64(8)); hl = 16; } else if (size === 0) size = src.size - pos;
       if (size < hl) break;
-      if (type === 'moov') { moov = { s: pos + hl, e: Math.min(pos + size, file.size) }; break; }
+      if (type === 'moov') { moov = { s: pos + hl, e: Math.min(pos + size, src.size) }; break; }
       pos += size;
     }
     var out = {};
-    if (!moov || moov.e - moov.s > 96e6) return out;
-    var dv = new DataView(await file.slice(moov.s, moov.e).arrayBuffer());
+    if (!moov || moov.e - moov.s > (src.max || 96e6)) return out;
+    var dv = new DataView(await src.read(moov.s, moov.e));
     var top = boxes(dv, 0, dv.byteLength);
     var mvhd = find(top, 'mvhd');
     if (mvhd) {
@@ -295,6 +298,69 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
       v.src = url;
     });
   }
+  /* ---------- The trip's photo folder in Google Drive ---------- */
+  // A date and time written into a file name, as most Android phones, drones and action cameras do.
+  function nameTime(name) {
+    var m = /(20\d\d)[-_.]?([01]\d)[-_.]?([0-3]\d)[-_ T.]?([0-2]\d)[-_.]?([0-5]\d)[-_.]?([0-5]\d)/.exec(name);
+    if (!m) return null;
+    var d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+    return isNaN(d) || d.getMonth() !== +m[2] - 1 ? null : d.getTime();
+  }
+  function driveEntry(r) {
+    return { id: r.id, drive: r.drive, by: r.by || '', file: null, size: r.size, name: r.name, kind: r.kind, t0: r.t0, tSrc: r.tSrc, dur: r.dur || 0, own: r.own || null,
+      shift: shifts[r.name] || 0, thumbBlob: null, thumb: Drive.thumb(r.drive, 240),
+      url: r.kind === 'video' ? Drive.mediaUrl(r.drive, Sync.apiKey) : Drive.thumb(r.drive, 2000) };
+  }
+  async function driveRecord(f) {
+    var r = { id: 'd' + f.id, trip: trip.id, drive: f.id, mod: f.modified, name: f.name, size: f.size, kind: f.kind, by: f.by, dur: f.dur, own: f.lat != null && !(f.lat === 0 && f.lon === 0) ? { lat: f.lat, lon: f.lon } : null, thumb: null };
+    if (f.kind === 'photo') {
+      var e = /^(\d{4}):(\d\d):(\d\d) (\d\d):(\d\d):(\d\d)/.exec(f.exifTime || ''), named = nameTime(f.name);
+      if (e) { r.t0 = new Date(+e[1], +e[2] - 1, +e[3], +e[4], +e[5], +e[6]).getTime(); r.tSrc = 'the time the camera saved in the photo'; }
+      else if (named) { r.t0 = named; r.tSrc = 'the date in the file name'; }
+      else { r.t0 = f.modified || f.created; r.tSrc = 'the file date (less exact)'; }
+      return r;
+    }
+    var info = {};
+    try { if (f.size) info = await parseMp4(Drive.reader(f.id, f.size, Sync.apiKey)); } catch (e2) {}
+    r.dur = info.dur || f.dur || 0;
+    if (info.gps) r.own = info.gps;
+    var fromName = nameTime(f.name);
+    if (info.exact) { r.t0 = info.exact; r.tSrc = 'the time the camera saved in the file'; }
+    else if (info.created) {
+      var local = LOCAL_CLOCK_NAMES.test(f.name);
+      r.t0 = local ? asLocal(info.created) : info.created; r.tSrc = local ? 'the camera clock saved in the file' : 'the time saved in the file';
+    } else if (fromName) { r.t0 = fromName; r.tSrc = 'the date in the file name'; }
+    else { r.t0 = (f.modified || f.created) - r.dur * 1000; r.tSrc = 'the file date (less exact)'; }
+    return r;
+  }
+  var scanning = false;
+  async function scanDrive() {
+    if (scanning || source !== 'phone' || !trip.driveFolder) return;
+    scanning = true; $('driveBtn').disabled = true;
+    try {
+      say('Reading the trip photo folder in Google Drive…');
+      var files = await Drive.listFolder(trip.driveFolder, Sync.apiKey);
+      var known = {}, seen = {}, fresh = 0;
+      (await TM.mediaAll()).forEach(function (r) { if (r.trip === trip.id && r.drive) known[r.id] = r; });
+      var recs = [];
+      for (var i = 0; i < files.length; i++) {
+        var f = files[i], r = known['d' + f.id];
+        if (!r || r.mod !== f.modified) {
+          say('Reading the trip photo folder: ' + (i + 1) + ' of ' + files.length + ' (' + f.name + ')');
+          r = await driveRecord(f); await TM.mediaPut(r); fresh++;
+        }
+        seen[r.id] = 1; recs.push(r);
+      }
+      Object.keys(known).forEach(function (id) { if (!seen[id]) TM.mediaDel(id); });     // removed from the folder
+      media = media.filter(function (m) { return !m.drive; });
+      recs.forEach(function (r) { media.push(driveEntry(r)); });
+      place(); needFit = true; render();
+      var nP = recs.filter(function (r) { return r.kind === 'photo'; }).length, lost = media.filter(function (m) { return m.drive && m.lat == null; }).length;
+      say('Trip photo folder: ' + nP + (nP === 1 ? ' photo' : ' photos') + ', ' + (recs.length - nP) + (recs.length - nP === 1 ? ' clip' : ' clips') + (fresh ? ' (' + fresh + ' new)' : '') + '.' +
+        (lost ? ' ' + lost + ' could not be placed on the map — open one to see why.' : ''));
+    } catch (e) { say(e.message || 'The trip photo folder could not be read.'); }
+    scanning = false; $('driveBtn').disabled = false;
+  }
   function remember(m) {
     TM.mediaPut({ id: m.id, trip: trip.id, name: m.name, size: m.size, kind: m.kind, t0: m.t0, tSrc: m.tSrc, dur: m.dur, own: m.own, thumb: m.thumbBlob || null });
   }
@@ -303,6 +369,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
     return TM.mediaAll().then(function (recs) {
       recs.forEach(function (r) {
         if (r.trip !== trip.id || media.some(function (x) { return !x.remote && x.id === r.id; })) return;
+        if (r.drive) { if (trip.driveFolder) media.push(driveEntry(r)); return; }
         media.push({ id: r.id, file: null, url: null, name: r.name, size: r.size, kind: r.kind, t0: r.t0, tSrc: r.tSrc, dur: r.dur || 0, own: r.own || null,
           shift: shifts[r.name] || 0, thumbBlob: r.thumb || null, thumb: r.thumb ? URL.createObjectURL(r.thumb) : null });
       });
@@ -318,7 +385,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
       url: URL.createObjectURL(file), thumb: null, dur: 0, own: null, shift: shifts[file.name] || 0 };
     if (isVideo) {
       var info = {};
-      try { info = await parseMp4(file); } catch (e) {}
+      try { info = await parseMp4(fileSrc(file)); } catch (e) {}
       m.dur = info.dur || await videoDuration(m.url);
       m.thumbBlob = await videoThumb(m.url, m.dur);
       m.own = info.gps || null;
@@ -366,7 +433,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
       m.t = m.t0 + m.shift * 1000;
       m.lat = m.lon = null; m.locSrc = null;
       if (m.own) { m.lat = m.own.lat; m.lon = m.own.lon; m.locSrc = 'own'; return; }
-      var p = TM.locate(track, m.t);
+      var p = TM.locate(m.drive ? routeFor(m.by) : track, m.t);
       if (p) { m.lat = p.lat; m.lon = p.lon; m.locSrc = 'track'; return; }
       var best = null, bestGap = NEAR_MARK_MS, end = m.t + m.dur * 1000;
       pinned.forEach(function (k) {
@@ -383,6 +450,13 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
         if (v.kind === 'video' && v.dur > 0 && k.t >= v.t && k.t <= v.t + v.dur * 1000) { k.clip = { id: v.id, off: (k.t - v.t) / 1000 }; break; }
       }
     });
+  }
+  // Whose route to place a Drive item on: the uploader's when known, otherwise yours if you are the only one with a route.
+  function routeFor(by) {
+    var theirs = by ? otherRoutes.filter(function (r) { return r.name === by; })[0] : null;
+    if (theirs) return theirs.pts;
+    if (!otherRoutes.length || (by && Sync.state.user && by === Sync.state.user.name)) return track;
+    return [];
   }
   function byId(id) { for (var i = 0; i < media.length; i++) if (media[i].id === id) return media[i]; return null; }
   function marksIn(v) { return marks.filter(function (k) { return k.clip && k.clip.id === v.id; }); }
@@ -452,7 +526,9 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
     var el = h('video', { controls: '', playsinline: '', preload: 'metadata' });
     el.src = v.url;
     if (startAt > 0) el.addEventListener('loadedmetadata', function () { el.currentTime = startAt; }, { once: true });
-    el.addEventListener('error', function () { el.replaceWith(h('p', { text: 'This browser cannot play ' + v.name + '. The times and map position still work; open the file in your video player and go to the time shown.' })); });
+    el.addEventListener('error', function () {
+      if (v.drive) { el.replaceWith(h('p', { text: 'This clip could not be played here. Use Open in Google Drive below to watch it' + (startAt > 0 ? ', and go to ' + fmtOffset(startAt) + '.' : '.') })); return; }
+      el.replaceWith(h('p', { text: 'This browser cannot play ' + v.name + '. The times and map position still work; open the file in your video player and go to the time shown.' })); });
     return el;
   }
   function closedNote(m) {
@@ -468,7 +544,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
   }
   function whereText(m) {
     if (m.locSrc === 'own') return 'Placed by GPS saved in the file.';
-    if (m.locSrc === 'track') return 'Placed on your recorded route by its time.';
+    if (m.locSrc === 'track') return m.drive && m.by ? 'Placed on a recorded route by its time.' : 'Placed on your recorded route by its time.';
     if (m.locSrc === 'mark') return 'Placed at mark #' + m.nearMark + ', the closest mark in time.';
     return 'Not on the map: the file has no GPS, and no route point or mark is within 10 minutes of its time. If the time looks wrong, correct it below.';
   }
@@ -527,10 +603,12 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
       h('div', { class: 'facts' }, [
         h('b', { text: fmtLocal(m.t) }), m.kind === 'video' && m.dur ? ' · ' + fmtOffset(m.dur) + ' long' : '',
         h('br'), 'Time from ' + m.tSrc + (m.shift ? ', corrected by ' + m.shift + ' s' : '') + '.',
-        h('br'), whereText(m)
+        h('br'), whereText(m),
+        m.drive ? h('br') : null, m.drive ? 'From the trip photo folder' + (m.by ? ', added by ' + m.by : '') + '.' : null
       ]),
       fixControls(m),
-      shareRow(m),
+      m.drive ? null : shareRow(m),
+      m.drive ? h('div', { class: 'row' }, [h('a', { class: 'btn', href: Drive.viewUrl(m.drive), target: '_blank', rel: 'noopener', text: 'Open in Google Drive' })]) :
       h('div', { class: 'row' }, [h('button', { class: 'btn', type: 'button', text: 'Remove from map', onclick: function () {
         if (m.url) URL.revokeObjectURL(m.url); TM.mediaDel(m.id); media = media.filter(function (x) { return x !== m; }); sel = null; place(); render();
       } })])
@@ -539,7 +617,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
 
   /* ---------- Photos shared with the trip ---------- */
   var SHARE_MAX = 900000;        // a shared picture must fit in one database record
-  function canShare() { return source === 'phone' && !!trip.cloudId && !!Sync.state.user && !trip.closed; }
+  function canShare() { return source === 'phone' && !!trip.cloudId && !!Sync.state.user && !trip.closed && !trip.driveFolder; }
   function sharedRec(id) { return (Sync.state.photos || []).filter(function (p) { return p.id === id; })[0] || null; }
   function cardOf(m) { return { id: m.id, name: m.name, kind: m.kind, t: m.t, dur: m.dur || 0, lat: m.lat, lon: m.lon }; }
   // Items other people shared (and your own from another device) appear as read-only entries.
@@ -622,6 +700,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
       title = h('div', { class: 'entry-title' }, [h('time', { text: fmtTime(it.t) }), (it.remote ? it.by + ' · ' : '') + it.name]);
       var n = it.kind === 'video' ? marksIn(it).length : 0;
       sub.appendChild(document.createTextNode((it.kind === 'video' ? 'Clip' + (it.dur ? ' · ' + fmtOffset(it.dur) : '') + (n ? ' · ' + n + (n === 1 ? ' mark' : ' marks') + ' inside' : '') : 'Photo')));
+      if (it.drive) sub.appendChild(document.createTextNode(' · Drive' + (it.by ? ' · ' + it.by : '')));
       if (!it.remote && sharedRec(it.id)) sub.appendChild(document.createTextNode(' · shared'));
       if (it.remote) sub.appendChild(document.createTextNode(' · shared by ' + it.by));
       if (it.lat == null) { sub.appendChild(document.createTextNode(' · ')); sub.appendChild(h('span', { class: 'warn', text: 'not on map' })); }
@@ -646,6 +725,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
         h('ol', {}, [
           h('li', {}, [h('b', { text: 'On the trail: ' }), 'tap Start route in the marker, and tap MARK when something happens.']),
           h('li', {}, [h('b', { text: 'Back home: ' }), 'on this phone your marks and route appear here by themselves. On a computer, export the GPX from the phone and choose Open GPX.']),
+          h('li', {}, [h('b', { text: 'Whole group: ' }), 'link a Google Drive folder to the trip (in the marker, under the trip name) and everyone\'s photos and videos in it appear here.']),
           h('li', {}, [h('b', { text: 'Add photos & videos: ' }), 'each one is placed by its own GPS, or by where your route was at the moment it was shot. Marks made during a clip jump straight to that moment.'])
         ]),
         h('p', { text: 'Your files stay on this device. Nothing is uploaded. The map remembers where each one goes; to view a file on a later visit, pick it again.' })
@@ -664,6 +744,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
     renderMap(); renderViewer(); renderList();
     $('playBtn').disabled = track.length < 2;
     $('shareBtn').hidden = !canShare();
+    $('driveBtn').hidden = !(source === 'phone' && trip.driveFolder);
     if (focusId && $(focusId)) $(focusId).focus();
   }
 
@@ -782,8 +863,9 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
   });
   Sync.attach(trip, function () { return { marks: TM.load('tm.marks:' + trip.id, []), track: TM.load('tm.track:' + trip.id, []) }; });
   $('shareBtn').addEventListener('click', shareAll);
+  $('driveBtn').addEventListener('click', scanDrive);
   loadData(); mergeShared(); place(); render();
-  recall().then(function () { if (media.length) { mergeShared(); place(); needFit = true; render(); } });
+  recall().then(function () { if (media.length) { mergeShared(); place(); needFit = true; render(); } scanDrive(); });
   window.addEventListener('resize', function () { map.invalidateSize(); });
   window.__tm = { parseMp4: parseMp4, media: function () { return media; }, marks: function () { return marks; } };   // for testing
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(function () {});

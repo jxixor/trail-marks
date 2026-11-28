@@ -502,7 +502,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     var p = $('tripPanel');
     if (p.hidden) return;
     var keep = {}, focusId = document.activeElement && document.activeElement.id;
-    ['tripRename', 'newTripName', 'joinCode', 'inviteEmail'].forEach(function (id) { if ($(id)) keep[id] = $(id).value; });
+    ['tripRename', 'newTripName', 'joinCode', 'inviteEmail', 'driveLink'].forEach(function (id) { if ($(id)) keep[id] = $(id).value; });
     p.textContent = '';
     function field(id, label, value, placeholder) {
       var input = h('input', { id: id, type: 'text', maxlength: '80', placeholder: placeholder || '', autocomplete: 'off' });
@@ -602,6 +602,28 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
       })]));
     } else if (trip.closed) p.appendChild(para('The organizer closed this trip. Everything in it stays here for you.'));
 
+    // The trip's photo folder: an ordinary Google Drive folder that everyone uploads to
+    p.appendChild(h('h2', { text: 'Trip photos and videos' }));
+    if (trip.driveFolder) {
+      p.appendChild(para('This trip has a photo folder in Google Drive. Everyone adds their original photos and videos to it with the Google Drive app, and they appear on the Trip map.'));
+      p.appendChild(h('div', { class: 'row' }, [
+        h('a', { class: 'btn solid', href: Drive.folderUrl(trip.driveFolder), target: '_blank', rel: 'noopener', text: 'Open the photo folder' }),
+        mine ? btn('Unlink folder', '', function () { setFolder(null); }) : null
+      ]));
+    } else if (mine) {
+      p.appendChild(para('Make a folder in your Google Drive, share it with your group as Editor, and set General access to "Anyone with the link" (Viewer). Then paste the folder link here. Everyone\'s photos and videos in it appear on the Trip map.'));
+      var dl = h('input', { id: 'driveLink', type: 'url', autocomplete: 'off', autocapitalize: 'none', placeholder: 'https://drive.google.com/drive/folders/…' });
+      dl.value = keep.driveLink || '';
+      p.appendChild(h('label', { class: 'field', for: 'driveLink' }, [h('span', { text: 'Google Drive folder link' }), dl]));
+      p.appendChild(h('div', { class: 'row' }, [btn('Link folder', '', function () {
+        var id = Drive.parseFolder($('driveLink').value);
+        if (!id) { folderMsg = 'That does not look like a Google Drive folder link.'; renderTrip(); return; }
+        folderMsg = 'Checking the folder…'; renderTrip();
+        Drive.checkFolder(id, Sync.apiKey).then(function (f) { delete keep.driveLink; if ($('driveLink')) $('driveLink').value = ''; setFolder(id, f.name); }, function (e) { folderMsg = e.message; renderTrip(); });
+      })]));
+    } else p.appendChild(para('The organizer has not linked a photo folder to this trip yet.'));
+    if (folderMsg) p.appendChild(h('div', { class: 'msg notice', role: 'status', text: folderMsg }));
+
     // Personal copy in Google Drive
     p.appendChild(h('h2', { text: 'Your copy in Google Drive' }));
     var dinfo = Drive.info(trip.id);
@@ -658,7 +680,11 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     }
     if (joinMsg && (joinInfo || !S.user)) p.appendChild(h('div', { class: 'msg', role: 'status', text: joinMsg }));
   }
-  var driveBusy = false, driveMsg = '';
+  var driveBusy = false, driveMsg = '', folderMsg = '';
+  function setFolder(id, name) {
+    var done = function () { TM.trips.update(trip.id, { driveFolder: id }); folderMsg = id ? 'Linked “' + name + '”. Open the Trip map to see what is in it.' : 'Folder unlinked. Nothing was deleted from Google Drive.'; renderTrip(); };
+    if (trip.cloudId) Sync.updateTrip({ driveFolder: id }).then(done, function (e) { folderMsg = e.message; renderTrip(); }); else done();
+  }
   function tripJson() {
     return JSON.stringify({ app: 'Trail Marks', saved: new Date().toISOString(), trip: { name: trip.name, closed: !!trip.closed },
       members: Sync.state.members.map(function (m) { return { name: m.name, organizer: !!m.owner }; }),
@@ -671,7 +697,8 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     driveBusy = true; driveMsg = 'Asking Google for permission…'; renderTrip();
     saveTrack();
     var voiced = marks.filter(function (m) { return m.audio; });
-    Promise.all([tokenP, Promise.all(voiced.map(function (m) { return TM.audioGet(m.id); }))]).then(function (r) {
+    var folderP = trip.driveFolder ? Drive.listFolder(trip.driveFolder, Sync.apiKey).catch(function () { return []; }) : Promise.resolve([]);
+    Promise.all([tokenP, Promise.all(voiced.map(function (m) { return TM.audioGet(m.id); })), folderP]).then(function (r) {
       var audio = [];
       voiced.forEach(function (m, i) { if (r[1][i]) audio.push({ id: m.id, name: 'mark-' + m.n + '-' + fmtLocal(m.t).replace(/[: ]/g, '-') + (/mp4/.test(r[1][i].type) ? '.m4a' : '.webm'), mime: r[1][i].type || 'audio/mp4', blob: r[1][i] }); });
       var name = slug(), routes = Sync.state.others.routes;
@@ -679,7 +706,10 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
         return { id: p.id, mime: 'image/jpeg', name: (p.mine ? 'me' : p.by) + '-' + fmtLocal(p.t).replace(/[: ]/g, '-') + '-' + p.name.replace(/\.[^.]+$/, '') + '.jpg', load: function () { return Sync.photoFull(p.id); } };
       });
       return Drive.save(r[0], { key: trip.id, folderName: 'Trail Marks – ' + trip.name,
-        extras: [{ bucket: 'audio', folder: 'Voice notes', items: audio }, { bucket: 'photos', folder: 'Photos', items: shots }],
+        extras: [{ bucket: 'audio', folder: 'Voice notes', items: audio }, { bucket: 'photos', folder: 'Photos', items: shots },
+          { bucket: 'folder', folder: 'Trip folder photos', items: r[2].filter(function (f) { return f.kind === 'photo'; }).map(function (f) {
+            return { id: f.id, name: f.name, mime: f.mime || 'image/jpeg', load: function () { return Drive.fetchBlob(f.id, Sync.apiKey); } };
+          }) }],
         onStep: function (text) { driveMsg = text; renderTrip(); },
         files: [
           { name: name + '.kml', mime: 'application/vnd.google-earth.kml+xml', content: TM.toKml(allMarks(), track, null, routes, trip.name) },
@@ -688,7 +718,8 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
           { name: name + '.json', mime: 'application/json', content: tripJson() }
         ] });
     }).then(function (res) {
-      driveBusy = false; driveMsg = 'Saved to your Google Drive: ' + res.files + ' files' + (res.counts.audio ? ', ' + res.counts.audio + (res.counts.audio === 1 ? ' voice note' : ' voice notes') : '') + (res.counts.photos ? ', ' + res.counts.photos + (res.counts.photos === 1 ? ' shared photo' : ' shared photos') : '') + '.'; renderTrip();
+      var fp = res.counts.folder || 0;
+      driveBusy = false; driveMsg = 'Saved to your Google Drive: ' + res.files + ' files' + (res.counts.audio ? ', ' + res.counts.audio + (res.counts.audio === 1 ? ' voice note' : ' voice notes') : '') + (res.counts.photos ? ', ' + res.counts.photos + (res.counts.photos === 1 ? ' shared photo' : ' shared photos') : '') + (fp ? ', ' + fp + (fp === 1 ? ' photo' : ' photos') + ' from the trip folder' : '') + '.' + (trip.driveFolder ? ' Videos are not copied; download those from the trip folder.' : ''); renderTrip();
     }, function (e) { driveBusy = false; driveMsg = e.message; renderTrip(); });
   }
   // Uses a route recorded by another tracking app (GPX file) as your route for this trip.
@@ -716,7 +747,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
       save(KM, marks); save(KS, st);
     }
     if (kind === 'restoreTrack') { track = data; save(KT, track); showRoute(); }
-    if (kind === 'auth') { joinMsg = ''; tripMsg = ''; driveMsg = ''; }
+    if (kind === 'auth') { joinMsg = ''; tripMsg = ''; driveMsg = ''; folderMsg = ''; }
     renderTrip(); renderJoin();
     if (kind !== 'status') render();
   }

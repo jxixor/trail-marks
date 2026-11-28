@@ -98,5 +98,70 @@ var Drive = (function () {
   }
   function info(tripId) { return TM.load('tm.drive:' + tripId, null); }
 
-  return { save: save, info: info };
+  /* ---------- The trip's photo folder: a normal Drive folder shared as "anyone with the link can view" ---------- */
+  function parseFolder(text) {
+    text = String(text || '').trim();
+    var m = /\/folders\/([A-Za-z0-9_-]{10,})/.exec(text) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(text) || /^([A-Za-z0-9_-]{15,})$/.exec(text);
+    return m ? m[1] : null;
+  }
+  function pub(url) {
+    return fetch(url).then(function (res) {
+      return res.text().then(function (text) {
+        var body = null;
+        try { body = text ? JSON.parse(text) : null; } catch (e) {}
+        if (res.ok) return body;
+        var msg = (body && body.error && body.error.message) || '', err;
+        if (res.status === 404) err = new Error('That folder cannot be read. In Google Drive, open the folder\'s Share settings and set General access to "Anyone with the link" (Viewer).');
+        else if (res.status === 403 && /denied on the service|has not been used|is disabled|blocked|not been enabled/i.test(msg)) err = new Error('The app is not allowed to read Google Drive yet. The app owner needs to turn on the Google Drive API and let the app\'s key use it.');
+        else if (res.status === 403 || res.status === 429) err = new Error('Google Drive is limiting requests right now. Try again in a few minutes.');
+        else err = new Error('Google Drive error' + (msg ? ': ' + msg : ' (' + res.status + ').'));
+        err.status = res.status; throw err;
+      });
+    }, function () { throw new Error('No connection. Reading the trip photo folder needs signal.'); });
+  }
+  function checkFolder(id, key) {
+    return pub(API + '/' + id + '?fields=id,name,mimeType&supportsAllDrives=true&key=' + key).then(function (f) {
+      if (f.mimeType !== 'application/vnd.google-apps.folder') throw new Error('That link is a file, not a folder. Paste the link to the folder.');
+      return f;
+    });
+  }
+  // Every photo and video in the folder and its sub-folders (three levels deep, up to 3000 files).
+  function listFolder(id, key) {
+    var out = [], queue = [{ id: id, depth: 0 }];
+    var fields = 'nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,imageMediaMetadata(time,location),videoMediaMetadata(durationMillis),owners(displayName),lastModifyingUser(displayName))';
+    function page(folder, token) {
+      var url = API + '?q=' + encodeURIComponent("'" + folder.id + "' in parents and trashed = false") + '&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=' + encodeURIComponent(fields) + '&key=' + key + (token ? '&pageToken=' + encodeURIComponent(token) : '');
+      return pub(url).then(function (r) {
+        (r.files || []).forEach(function (f) {
+          if (f.mimeType === 'application/vnd.google-apps.folder') { if (folder.depth < 3) queue.push({ id: f.id, depth: folder.depth + 1 }); return; }
+          var isVideo = /^video\//.test(f.mimeType) || /\.(mp4|mov|m4v|insv|360)$/i.test(f.name), isPhoto = /^image\//.test(f.mimeType);
+          if ((!isVideo && !isPhoto) || out.length >= 3000) return;
+          var im = f.imageMediaMetadata || {}, loc = im.location || {};
+          out.push({ id: f.id, name: f.name, kind: isVideo ? 'video' : 'photo', mime: f.mimeType, size: Number(f.size) || 0, created: Date.parse(f.createdTime), modified: Date.parse(f.modifiedTime),
+            exifTime: im.time || null, lat: typeof loc.latitude === 'number' ? loc.latitude : null, lon: typeof loc.longitude === 'number' ? loc.longitude : null,
+            dur: f.videoMediaMetadata && f.videoMediaMetadata.durationMillis ? Number(f.videoMediaMetadata.durationMillis) / 1000 : 0,
+            by: (f.owners && f.owners[0] && f.owners[0].displayName) || (f.lastModifyingUser && f.lastModifyingUser.displayName) || '' });
+        });
+        return r.nextPageToken ? page(folder, r.nextPageToken) : null;
+      });
+    }
+    function next() { return queue.length ? page(queue.shift()).then(next) : out; }
+    return next();
+  }
+  function mediaUrl(id, key) { return API + '/' + id + '?alt=media&key=' + key; }
+  function thumb(id, width) { return 'https://drive.google.com/thumbnail?id=' + id + '&sz=w' + width; }
+  function viewUrl(id) { return 'https://drive.google.com/file/d/' + id + '/view'; }
+  function folderUrl(id) { return 'https://drive.google.com/drive/folders/' + id; }
+  // Reads byte ranges of a file in the folder, so a video's capture time and GPS can be read without downloading it.
+  function reader(id, size, key) {
+    return { size: size, max: 16e6, read: function (a, b) {
+      return fetch(mediaUrl(id, key), { headers: { Range: 'bytes=' + a + '-' + (b - 1) } }).then(function (res) {
+        if (!res.ok) throw new Error('range read failed');
+        return res.arrayBuffer();
+      });
+    } };
+  }
+  function fetchBlob(id, key) { return fetch(mediaUrl(id, key)).then(function (res) { return res.ok ? res.blob() : null; }, function () { return null; }); }
+
+  return { save: save, info: info, parseFolder: parseFolder, checkFolder: checkFolder, listFolder: listFolder, mediaUrl: mediaUrl, thumb: thumb, viewUrl: viewUrl, folderUrl: folderUrl, reader: reader, fetchBlob: fetchBlob };
 })();

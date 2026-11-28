@@ -113,7 +113,7 @@ var Sync = (function () {
     try { need(); } catch (e) { return Promise.reject(e); }
     var ref = db.collection('trips').doc(), me = S.user, members = {};
     members[me.uid] = { name: me.name, email: me.email.toLowerCase() };
-    var write = ref.set({ name: t.name, ownerId: me.uid, ownerName: me.name, memberIds: [me.uid], members: members, invited: [], createdAt: Date.now(), closed: !!t.closed });
+    var write = ref.set({ name: t.name, ownerId: me.uid, ownerName: me.name, memberIds: [me.uid], members: members, invited: [], createdAt: Date.now(), closed: !!t.closed, driveFolder: t.driveFolder || null });
     return withTimeout(write, 15000, 'No connection. Sharing a trip needs signal.').then(function () {
       TM.trips.update(t.id, { cloudId: ref.id, ownerId: me.uid });
       return ref.id;
@@ -228,7 +228,7 @@ var Sync = (function () {
       if (!snap.exists) { if (!snap.metadata.fromCache && !snap.metadata.hasPendingWrites) { S.error = 'This shared trip was deleted by its organizer. Your own marks are still on this phone.'; cb('status'); } return; }
       var d = snap.data();
       if (!snap.metadata.hasPendingWrites) S.error = '';
-      trip = TM.trips.update(trip.id, { name: d.name, closed: !!d.closed, ownerId: d.ownerId }) || trip;
+      trip = TM.trips.update(trip.id, { name: d.name, closed: !!d.closed, ownerId: d.ownerId, driveFolder: d.driveFolder || null }) || trip;
       S.members = (d.memberIds || []).map(function (uid) { var c = (d.members || {})[uid] || {}; return { uid: uid, name: c.name || 'Someone', email: c.email || '', owner: uid === d.ownerId, me: uid === me }; });
       S.invited = d.invited || [];
       cb('trip');
@@ -402,6 +402,6 @@ var Sync = (function () {
     return { code: 'ok', text: 'Shared · up to date' };
   }
 
-  return { sharePhoto: sharePhoto, unsharePhoto: unsharePhoto, photoFull: photoFull, driveToken: driveToken, invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
+  return { apiKey: CONFIG.apiKey, sharePhoto: sharePhoto, unsharePhoto: unsharePhoto, photoFull: photoFull, driveToken: driveToken, invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
     peek: peek, join: join, myTrips: myTrips, updateTrip: updateTrip, inviteUrl: inviteUrl, attach: attach, touch: touch, status: status };
 })();
