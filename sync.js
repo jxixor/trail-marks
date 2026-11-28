@@ -19,7 +19,7 @@ var Sync = (function () {
   var ROUTE_EVERY_MS = 60000;      // the unfinished route piece is re-sent at most this often
 
   var S = { ready: false, user: null, error: '', pending: 0, fromCache: true,
-    others: { marks: [], routes: [] }, members: [], invited: [], appOwner: false };
+    others: { marks: [], routes: [] }, members: [], invited: [], photos: [], appOwner: false };
   var db = null, auth = null, cb = function () {}, trip = null, getOwn = null;
   var unsub = [], pushTimer = 0, lastRoutePush = 0, cloudMine = {}, markPending = 0, routePending = 0;
 
@@ -202,7 +202,7 @@ var Sync = (function () {
     if (m && m.email) upd.invited = FV().arrayRemove(m.email);
     var ref = db.collection('trips').doc(trip.cloudId);
     return updateTrip(upd).then(function () {
-      return Promise.all(['marks', 'routes'].map(function (c) {
+      return Promise.all(['marks', 'routes', 'photos', 'images'].map(function (c) {
         return ref.collection(c).where('uid', '==', uid).get().then(function (snap) {
           var refs = []; snap.forEach(function (d) { refs.push(d.ref); });
           var jobs = [];
@@ -219,7 +219,7 @@ var Sync = (function () {
   function stop() { unsub.forEach(function (u) { try { u(); } catch (e) {} }); unsub = []; }
   function restart() {
     stop();
-    cloudMine = {}; markPending = routePending = 0; S.pending = 0; S.members = []; S.invited = [];
+    cloudMine = {}; markPending = routePending = 0; S.pending = 0; S.members = []; S.invited = []; S.photos = [];
     S.others = trip ? TM.load('tm.others:' + trip.id, { marks: [], routes: [] }) : { marks: [], routes: [] };
     if (!S.ready || !S.user || !trip || !trip.cloudId) return;
     var ref = db.collection('trips').doc(trip.cloudId), me = S.user.uid;
@@ -277,7 +277,56 @@ var Sync = (function () {
       cb('others');
     }, lost));
 
+    // Shared photos and clip stills: small cards with thumbnails. The pictures themselves are fetched when opened.
+    unsub.push(ref.collection('photos').onSnapshot({ includeMetadataChanges: true }, function (snap) {
+      var list = [];
+      snap.forEach(function (doc) {
+        var d = doc.data();
+        list.push({ id: doc.id, uid: d.uid, by: d.by || 'Someone', mine: d.uid === me, name: d.name || 'Photo', kind: d.kind === 'video' ? 'video' : 'photo',
+          t: d.t, dur: d.dur || 0, lat: d.lat == null ? null : d.lat, lon: d.lon == null ? null : d.lon, thumb: thumbUrl(doc.id, d.thumb), pending: doc.metadata.hasPendingWrites });
+      });
+      list.sort(function (a, b) { return a.t - b.t; });
+      S.photos = list; cb('photos');
+    }, lost));
+
     push(true);
+  }
+  var thumbUrls = {};
+  function thumbUrl(id, bytes) {
+    if (!bytes) return null;
+    if (!thumbUrls[id]) { try { thumbUrls[id] = URL.createObjectURL(new Blob([bytes.toUint8Array()], { type: 'image/jpeg' })); } catch (e) { return null; } }
+    return thumbUrls[id];
+  }
+  function toBytes(blob) {
+    if (!blob) return Promise.resolve(null);
+    return blob.arrayBuffer().then(function (buf) { return firebase.firestore.Blob.fromUint8Array(new Uint8Array(buf)); });
+  }
+  // meta: { id, name, kind, t, dur, lat, lon }. full is the reduced-size picture (photos only); omit it to update just the card.
+  function sharePhoto(meta, thumbBlob, fullBlob) {
+    try { need(); } catch (e) { return Promise.reject(e); }
+    if (!trip || !trip.cloudId) return Promise.reject(new Error('Share the trip first, then share photos with it.'));
+    if (trip.closed) return Promise.reject(new Error('This trip is closed.'));
+    var ref = db.collection('trips').doc(trip.cloudId), me = S.user;
+    return Promise.all([toBytes(thumbBlob), toBytes(fullBlob)]).then(function (b) {
+      if (b[1]) ref.collection('images').doc(meta.id).set({ uid: me.uid, data: b[1] }).catch(fail);
+      var card = { id: meta.id, uid: me.uid, by: me.name, name: meta.name, kind: meta.kind, t: meta.t, dur: meta.dur || 0,
+        lat: meta.lat == null ? null : +meta.lat.toFixed(6), lon: meta.lon == null ? null : +meta.lon.toFixed(6), at: Date.now() };
+      if (b[0]) card.thumb = b[0];
+      ref.collection('photos').doc(meta.id).set(card, { merge: true }).catch(fail);
+    });
+  }
+  function unsharePhoto(id) {
+    if (!S.ready || !S.user || !trip || !trip.cloudId) return;
+    var ref = db.collection('trips').doc(trip.cloudId);
+    ref.collection('photos').doc(id).delete().catch(fail);
+    ref.collection('images').doc(id).delete().catch(fail);
+    if (thumbUrls[id]) { URL.revokeObjectURL(thumbUrls[id]); delete thumbUrls[id]; }
+  }
+  function photoFull(id) {
+    if (!S.ready || !S.user || !trip || !trip.cloudId) return Promise.resolve(null);
+    return db.collection('trips').doc(trip.cloudId).collection('images').doc(id).get().then(function (snap) {
+      return snap.exists ? new Blob([snap.data().data.toUint8Array()], { type: 'image/jpeg' }) : null;
+    }, function () { return null; });
   }
   // Marks of yours that exist in the shared trip but not on this phone (and were never sent from it) are copied back.
   function restoreMine() {
@@ -353,6 +402,6 @@ var Sync = (function () {
     return { code: 'ok', text: 'Shared · up to date' };
   }
 
-  return { driveToken: driveToken, invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
+  return { sharePhoto: sharePhoto, unsharePhoto: unsharePhoto, photoFull: photoFull, driveToken: driveToken, invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
     peek: peek, join: join, myTrips: myTrips, updateTrip: updateTrip, inviteUrl: inviteUrl, attach: attach, touch: touch, status: status };
 })();

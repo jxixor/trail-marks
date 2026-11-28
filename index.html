@@ -606,7 +606,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     p.appendChild(h('h2', { text: 'Your copy in Google Drive' }));
     var dinfo = Drive.info(trip.id);
     p.appendChild(para(dinfo && dinfo.savedAt ? 'Last saved ' + fmtLocal(dinfo.savedAt) + '. Saving again updates the same folder.'
-      : 'Saves the whole trip (map files, a spreadsheet, and your voice notes) into a folder in your own Google Drive. It stays yours after the trip is closed.'));
+      : 'Saves the whole trip (map files, a spreadsheet, your voice notes, and everyone\'s shared photos) into a folder in your own Google Drive. It stays yours after the trip is closed.'));
     var dsave = btn(dinfo && dinfo.savedAt ? 'Update my Drive copy' : 'Save a copy to my Google Drive', 'solid', function () { saveToDrive(); });
     dsave.disabled = !S.user || driveBusy;
     p.appendChild(h('div', { class: 'row' }, [dsave,
@@ -675,7 +675,11 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
       var audio = [];
       voiced.forEach(function (m, i) { if (r[1][i]) audio.push({ id: m.id, name: 'mark-' + m.n + '-' + fmtLocal(m.t).replace(/[: ]/g, '-') + (/mp4/.test(r[1][i].type) ? '.m4a' : '.webm'), mime: r[1][i].type || 'audio/mp4', blob: r[1][i] }); });
       var name = slug(), routes = Sync.state.others.routes;
-      return Drive.save(r[0], { key: trip.id, folderName: 'Trail Marks – ' + trip.name, audio: audio,
+      var shots = (Sync.state.photos || []).filter(function (p) { return p.kind === 'photo' && !p.pending; }).map(function (p) {
+        return { id: p.id, mime: 'image/jpeg', name: (p.mine ? 'me' : p.by) + '-' + fmtLocal(p.t).replace(/[: ]/g, '-') + '-' + p.name.replace(/\.[^.]+$/, '') + '.jpg', load: function () { return Sync.photoFull(p.id); } };
+      });
+      return Drive.save(r[0], { key: trip.id, folderName: 'Trail Marks – ' + trip.name,
+        extras: [{ bucket: 'audio', folder: 'Voice notes', items: audio }, { bucket: 'photos', folder: 'Photos', items: shots }],
         onStep: function (text) { driveMsg = text; renderTrip(); },
         files: [
           { name: name + '.kml', mime: 'application/vnd.google-earth.kml+xml', content: TM.toKml(allMarks(), track, null, routes, trip.name) },
@@ -684,7 +688,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
           { name: name + '.json', mime: 'application/json', content: tripJson() }
         ] });
     }).then(function (res) {
-      driveBusy = false; driveMsg = 'Saved to your Google Drive: ' + res.files + ' files' + (res.audio ? ' and ' + res.audio + (res.audio === 1 ? ' voice note' : ' voice notes') : '') + '.'; renderTrip();
+      driveBusy = false; driveMsg = 'Saved to your Google Drive: ' + res.files + ' files' + (res.counts.audio ? ', ' + res.counts.audio + (res.counts.audio === 1 ? ' voice note' : ' voice notes') : '') + (res.counts.photos ? ', ' + res.counts.photos + (res.counts.photos === 1 ? ' shared photo' : ' shared photos') : '') + '.'; renderTrip();
     }, function (e) { driveBusy = false; driveMsg = e.message; renderTrip(); });
   }
   // Uses a route recorded by another tracking app (GPX file) as your route for this trip.

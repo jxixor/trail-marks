@@ -7,7 +7,7 @@ rules_version = '2';
 //  - The app owner is the first account to sign in after these rules are published (stored in config/owner).
 //  - Shared trips can be created by the app owner and by anyone who has been invited to a trip.
 //  - A trip can be joined only by Google accounts whose email its organizer has added.
-//  - Members read everything in their trip and write only their own marks and route.
+//  - Members read everything in their trip and write only their own marks, route and shared photos.
 //  - The organizer can rename, close, invite, and remove people.
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -98,6 +98,23 @@ service cloud.firestore {
         allow create: if isMember(tripId) && isOpen(tripId) && request.resource.data.uid == request.auth.uid;
         allow update: if isMember(tripId) && isOpen(tripId)
           && resource.data.uid == request.auth.uid && request.resource.data.uid == request.auth.uid;
+        allow delete: if (isMember(tripId) && isOpen(tripId) && resource.data.uid == request.auth.uid) || isOrganizer(tripId);
+      }
+      // Shared photos: a small card with a thumbnail (photos) and the reduced-size picture itself (images).
+      match /photos/{photoId} {
+        allow read: if isMember(tripId);
+        allow create, update: if isMember(tripId) && isOpen(tripId)
+          && request.resource.data.uid == request.auth.uid
+          && (resource == null || resource.data.uid == request.auth.uid)
+          && (request.resource.data.get('thumb', null) == null || request.resource.data.thumb.size() <= 60000);
+        allow delete: if (isMember(tripId) && isOpen(tripId) && resource.data.uid == request.auth.uid) || isOrganizer(tripId);
+      }
+      match /images/{photoId} {
+        allow read: if isMember(tripId);
+        allow create, update: if isMember(tripId) && isOpen(tripId)
+          && request.resource.data.uid == request.auth.uid
+          && (resource == null || resource.data.uid == request.auth.uid)
+          && request.resource.data.data.size() <= 1000000;
         allow delete: if (isMember(tripId) && isOpen(tripId) && resource.data.uid == request.auth.uid) || isOrganizer(tripId);
       }
       match /routes/{routeId} {

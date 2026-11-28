@@ -104,6 +104,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
   <h1><a href="index.html" aria-label="Back to marker">←</a>Trip Map</h1>
   <button class="btn solid" type="button" id="addBtn">Add photos &amp; videos</button>
   <button class="btn" type="button" id="gpxBtn">Open GPX</button>
+  <button class="btn" type="button" id="shareBtn" hidden>Share photos</button>
   <button class="btn" type="button" id="playBtn">Play route</button>
   <details class="menu" id="menu">
     <summary class="btn">Export</summary>
@@ -301,7 +302,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
   function recall() {
     return TM.mediaAll().then(function (recs) {
       recs.forEach(function (r) {
-        if (r.trip !== trip.id || media.some(function (x) { return x.id === r.id; })) return;
+        if (r.trip !== trip.id || media.some(function (x) { return !x.remote && x.id === r.id; })) return;
         media.push({ id: r.id, file: null, url: null, name: r.name, size: r.size, kind: r.kind, t0: r.t0, tSrc: r.tSrc, dur: r.dur || 0, own: r.own || null,
           shift: shifts[r.name] || 0, thumbBlob: r.thumb || null, thumb: r.thumb ? URL.createObjectURL(r.thumb) : null });
       });
@@ -361,6 +362,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
   function place() {
     var pinned = marks.filter(function (k) { return k.gps === 'ok'; });
     media.forEach(function (m) {
+      if (m.remote) { m.t = m.t0; m.lat = m.rlat; m.lon = m.rlon; m.locSrc = m.lat == null ? null : 'shared'; return; }
       m.t = m.t0 + m.shift * 1000;
       m.lat = m.lon = null; m.locSrc = null;
       if (m.own) { m.lat = m.own.lat; m.lon = m.own.lon; m.locSrc = 'own'; return; }
@@ -456,7 +458,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
   function closedNote(m) {
     return h('div', { class: 'closed-file' }, [
       m.thumb ? h('img', { src: m.thumb, alt: '' }) : null,
-      h('p', { text: m.name + ' is remembered on the map, but the file is not open right now. Tap Add photos & videos and pick it again to view it.' })
+      h('p', { text: m.remote ? 'This clip was shared by ' + m.by + ' as a still frame. The video itself is on their phone.' : m.name + ' is remembered on the map, but the file is not open right now. Tap Add photos & videos and pick it again to view it.' })
     ]);
   }
   function voicePlayer(k) {
@@ -477,6 +479,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
       var key = groupKey(m.name);
       media.forEach(function (x) { if (x === m || (all && groupKey(x.name) === key)) { x.shift = sec; shifts[x.name] = sec; } });
       TM.save('tm.shifts', shifts); place(); render();
+      media.forEach(function (x) { if (!x.remote && sharedRec(x.id) && (x === m || (all && groupKey(x.name) === key))) Sync.sharePhoto(cardOf(x), null, null).catch(function () {}); });   // keep shared copies in step
     }
     input.addEventListener('change', function () { setShift(Number(input.value) || 0, false); });
     var same = media.filter(function (x) { return groupKey(x.name) === groupKey(m.name); }).length;
@@ -513,6 +516,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
     }
     var m = byId(sel.id);
     if (!m) return;
+    if (m.remote) { box.appendChild(remoteCard(m)); return; }
     var vid = m.kind === 'video' ? player(m, 0) : null, inside = m.kind === 'video' && m.url ? marksIn(m) : [];
     box.appendChild(h('div', { class: 'card viewer' }, [
       h('h2', { text: m.name }),
@@ -526,10 +530,82 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
         h('br'), whereText(m)
       ]),
       fixControls(m),
+      shareRow(m),
       h('div', { class: 'row' }, [h('button', { class: 'btn', type: 'button', text: 'Remove from map', onclick: function () {
         if (m.url) URL.revokeObjectURL(m.url); TM.mediaDel(m.id); media = media.filter(function (x) { return x !== m; }); sel = null; place(); render();
       } })])
     ]));
+  }
+
+  /* ---------- Photos shared with the trip ---------- */
+  var SHARE_MAX = 900000;        // a shared picture must fit in one database record
+  function canShare() { return source === 'phone' && !!trip.cloudId && !!Sync.state.user && !trip.closed; }
+  function sharedRec(id) { return (Sync.state.photos || []).filter(function (p) { return p.id === id; })[0] || null; }
+  function cardOf(m) { return { id: m.id, name: m.name, kind: m.kind, t: m.t, dur: m.dur || 0, lat: m.lat, lon: m.lon }; }
+  // Items other people shared (and your own from another device) appear as read-only entries.
+  function mergeShared() {
+    media = media.filter(function (m) { return !m.remote; });
+    if (source !== 'phone') return;
+    (Sync.state.photos || []).forEach(function (p) {
+      if (media.some(function (m) { return m.id === p.id; })) return;
+      media.push({ id: p.id, remote: true, mine: p.mine, by: p.mine ? 'you' : p.by, file: null, url: null, name: p.name, kind: p.kind, t0: p.t, shift: 0, dur: p.dur, own: null, rlat: p.lat, rlon: p.lon, thumb: p.thumb, tSrc: '' });
+    });
+  }
+  // A reduced-size JPEG of a photo, small enough to share.
+  async function shareCopy(file) {
+    var bmp = await createImageBitmap(file), side = 1600, q = 0.78;
+    for (var i = 0; i < 6; i++) {
+      var scale = Math.min(1, side / Math.max(bmp.width, bmp.height)), c = document.createElement('canvas');
+      c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+      c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+      var blob = await new Promise(function (r) { c.toBlob(r, 'image/jpeg', q); });
+      if (blob && blob.size <= SHARE_MAX) return blob;
+      side = Math.round(side * 0.8); q -= 0.06;
+    }
+    throw new Error('could not be made small enough to share');
+  }
+  async function shareOne(m) {
+    if (m.kind === 'photo' && !m.file) throw new Error(m.name + ' is not open. Pick it again with Add photos & videos, then share it.');
+    var full = null;
+    if (m.kind === 'photo') { try { full = await shareCopy(m.file); } catch (e) { throw new Error('This browser cannot prepare ' + m.name + ' for sharing.'); } }
+    await Sync.sharePhoto(cardOf(m), m.thumbBlob || null, full);
+  }
+  async function shareAll() {
+    var todo = media.filter(function (m) { return !m.remote && !sharedRec(m.id) && (m.kind === 'video' || m.file); }), done = 0, failed = 0;
+    if (!todo.length) { say('Nothing new to share. Add photos or clips first; ones already shared are skipped.'); return; }
+    $('shareBtn').disabled = true;
+    for (var i = 0; i < todo.length; i++) {
+      say('Sharing ' + (i + 1) + ' of ' + todo.length + ': ' + todo[i].name);
+      try { await shareOne(todo[i]); done++; } catch (e) { failed++; }
+    }
+    $('shareBtn').disabled = false;
+    say('Shared ' + done + ' with the trip.' + (failed ? ' ' + failed + ' could not be shared.' : '') + ' Photos are shared at reduced size; clips are shared as a still frame.');
+  }
+  function shareRow(m) {
+    if (!canShare()) return null;
+    var rec = sharedRec(m.id);
+    if (rec) return h('div', { class: 'row' }, [
+      h('span', { class: 'facts', text: 'Shared with the trip' + (rec.pending ? ' (waiting for signal)' : '') + '.' }),
+      h('button', { class: 'btn', type: 'button', text: 'Stop sharing', onclick: function () { Sync.unsharePhoto(m.id); } })
+    ]);
+    return h('div', { class: 'row' }, [h('button', { class: 'btn solid', type: 'button', text: m.kind === 'video' ? 'Share a still with the trip' : 'Share with the trip', onclick: function (e) {
+      e.currentTarget.disabled = true; say('Sharing ' + m.name + '…');
+      shareOne(m).then(function () { say(m.name + ' shared with the trip.'); }, function (er) { say(er.message); render(); });
+    } })]);
+  }
+  function remoteCard(m) {
+    var img = h('img', { src: m.thumb || '', alt: m.name });
+    if (m.kind === 'photo') Sync.photoFull(m.id).then(function (b) { if (b && img.isConnected) img.src = URL.createObjectURL(b); });
+    return h('div', { class: 'card viewer' }, [
+      h('h2', { text: m.name }),
+      m.kind === 'photo' ? img : closedNote(m),
+      h('div', { class: 'facts' }, [
+        h('b', { text: fmtLocal(m.t) }), m.kind === 'video' && m.dur ? ' · ' + fmtOffset(m.dur) + ' long' : '',
+        h('br'), 'Shared by ' + m.by + (m.kind === 'photo' ? ' at reduced size.' : '.'),
+        h('br'), m.lat == null ? 'No location was shared with it.' : 'Shown where it was taken.'
+      ]),
+      m.mine && canShare() ? h('div', { class: 'row' }, [h('button', { class: 'btn', type: 'button', text: 'Stop sharing', onclick: function () { Sync.unsharePhoto(m.id); sel = null; } })]) : null
+    ]);
   }
 
   /* ---------- Timeline ---------- */
@@ -543,9 +619,11 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
       else sub.textContent = it.gps === 'ok' ? it.lat.toFixed(5) + ', ' + it.lon.toFixed(5) : 'Time only';
     } else {
       badge = h('span', { class: 'badge' }, [it.thumb ? h('img', { src: it.thumb, alt: '' }) : (it.kind === 'video' ? '▶' : '◻')]);
-      title = h('div', { class: 'entry-title' }, [h('time', { text: fmtTime(it.t) }), it.name]);
+      title = h('div', { class: 'entry-title' }, [h('time', { text: fmtTime(it.t) }), (it.remote ? it.by + ' · ' : '') + it.name]);
       var n = it.kind === 'video' ? marksIn(it).length : 0;
       sub.appendChild(document.createTextNode((it.kind === 'video' ? 'Clip' + (it.dur ? ' · ' + fmtOffset(it.dur) : '') + (n ? ' · ' + n + (n === 1 ? ' mark' : ' marks') + ' inside' : '') : 'Photo')));
+      if (!it.remote && sharedRec(it.id)) sub.appendChild(document.createTextNode(' · shared'));
+      if (it.remote) sub.appendChild(document.createTextNode(' · shared by ' + it.by));
       if (it.lat == null) { sub.appendChild(document.createTextNode(' · ')); sub.appendChild(h('span', { class: 'warn', text: 'not on map' })); }
     }
     return h('li', {}, [h('button', { class: 'entry', type: 'button', 'aria-current': String(isSel(type, it.id)), onclick: function () { select(type, it.id, true); } }, [badge, title, sub])]);
@@ -585,6 +663,7 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
     var focusId = document.activeElement && document.activeElement.id;
     renderMap(); renderViewer(); renderList();
     $('playBtn').disabled = track.length < 2;
+    $('shareBtn').hidden = !canShare();
     if (focusId && $(focusId)) $(focusId).focus();
   }
 
@@ -697,12 +776,14 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
     var KM = 'tm.marks:' + trip.id, KT = 'tm.track:' + trip.id;
     if (kind === 'restoreMarks') TM.save(KM, TM.load(KM, []).concat(data).sort(function (a, b) { return a.t - b.t; }));
     if (kind === 'restoreTrack') TM.save(KT, data);
-    if (source !== 'phone' || kind === 'status' || kind === 'auth' || redraw) return;
-    redraw = setTimeout(function () { redraw = 0; loadData(); place(); render(); }, 300);
+    if (source !== 'phone' || redraw) return;
+    if (kind === 'status' || kind === 'auth') { render(); return; }
+    redraw = setTimeout(function () { redraw = 0; loadData(); mergeShared(); place(); render(); }, 300);
   });
   Sync.attach(trip, function () { return { marks: TM.load('tm.marks:' + trip.id, []), track: TM.load('tm.track:' + trip.id, []) }; });
-  loadData(); place(); render();
-  recall().then(function () { if (media.length) { place(); needFit = true; render(); } });
+  $('shareBtn').addEventListener('click', shareAll);
+  loadData(); mergeShared(); place(); render();
+  recall().then(function () { if (media.length) { mergeShared(); place(); needFit = true; render(); } });
   window.addEventListener('resize', function () { map.invalidateSize(); });
   window.__tm = { parseMp4: parseMp4, media: function () { return media; }, marks: function () { return marks; } };   // for testing
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(function () {});

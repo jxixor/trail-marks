@@ -45,15 +45,16 @@ var Drive = (function () {
     return call(token, API + '/' + id + '?fields=id,trashed').then(function (f) { return !f.trashed; }, function (e) { if (e.status === 404) return false; throw e; });
   }
 
-  // job: { key, folderName, files: [{ name, mime, content }], audio: [{ id, name, mime, blob }], onStep(text) }
+  // job: { key, folderName, files: [{ name, mime, content }], extras: [{ bucket, folder, items: [{ id, name, mime, blob | load() }] }], onStep(text) }
   // Remembers the Drive folder and file ids per trip, so saving again updates the same copy instead of making a new one.
   function save(token, job) {
     var key = 'tm.drive:' + job.key, st = TM.load(key, { files: {}, audio: {} }), step = job.onStep || function () {};
-    st.files = st.files || {}; st.audio = st.audio || {};
+    st.files = st.files || {}; st.sub = st.sub || {};
+    if (st.voiceFolderId && !st.sub.audio) st.sub.audio = st.voiceFolderId;
     step('Checking your Drive folder…');
     return alive(token, st.folderId).then(function (ok) {
       if (ok) return st.folderId;
-      st = { files: {}, audio: {} };
+      st = { files: {}, sub: {} };
       return folder(token, job.folderName).then(function (id) { st.folderId = id; TM.save(key, st); return id; });
     }).then(function () {
       var chain = Promise.resolve();
@@ -66,23 +67,33 @@ var Drive = (function () {
           }).then(function (r) { st.files[f.name] = r.id; TM.save(key, st); });
         });
       });
-      var fresh = (job.audio || []).filter(function (a) { return !st.audio[a.id]; });
-      if (fresh.length) chain = chain.then(function () {
-        return alive(token, st.voiceFolderId).then(function (ok) {
-          if (ok) return null;
-          return folder(token, 'Voice notes', st.folderId).then(function (id) { st.voiceFolderId = id; st.audio = {}; TM.save(key, st); });
-        });
-      });
-      fresh.forEach(function (a, i) {
+      // Sub-folders (voice notes, shared photos): only items not saved before are uploaded.
+      (job.extras || []).forEach(function (x) {
+        st[x.bucket] = st[x.bucket] || {};
+        var fresh = x.items.filter(function (a) { return !st[x.bucket][a.id]; });
+        if (!fresh.length) return;
         chain = chain.then(function () {
-          step('Saving voice note ' + (i + 1) + ' of ' + fresh.length + '…');
-          return upload(token, null, { name: a.name, parents: [st.voiceFolderId] }, a.mime, a.blob).then(function (r) { st.audio[a.id] = r.id; TM.save(key, st); });
+          return alive(token, st.sub[x.bucket]).then(function (ok) {
+            if (ok) return null;
+            return folder(token, x.folder, st.folderId).then(function (id) { st.sub[x.bucket] = id; st[x.bucket] = {}; TM.save(key, st); });
+          });
+        });
+        fresh.forEach(function (a, i) {
+          chain = chain.then(function () {
+            step('Saving ' + x.folder.toLowerCase() + ': ' + (i + 1) + ' of ' + fresh.length + '…');
+            return Promise.resolve(a.blob || a.load()).then(function (blob) {
+              if (!blob) return null;
+              return upload(token, null, { name: a.name, parents: [st.sub[x.bucket]] }, a.mime, blob).then(function (r) { st[x.bucket][a.id] = r.id; TM.save(key, st); });
+            });
+          });
         });
       });
       return chain;
     }).then(function () {
       st.savedAt = Date.now(); TM.save(key, st);
-      return { url: 'https://drive.google.com/drive/folders/' + st.folderId, files: job.files.length, audio: Object.keys(st.audio).length };
+      var counts = {};
+      (job.extras || []).forEach(function (x) { counts[x.bucket] = Object.keys(st[x.bucket] || {}).length; });
+      return { url: 'https://drive.google.com/drive/folders/' + st.folderId, files: job.files.length, counts: counts };
     });
   }
   function info(tripId) { return TM.load('tm.drive:' + tripId, null); }
