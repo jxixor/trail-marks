@@ -28,6 +28,7 @@ var Sync = (function () {
     if (/popup-closed|cancelled-popup|user-cancelled/.test(code)) return 'Sign-in was cancelled.';
     if (/network-request-failed|unavailable/.test(code)) return 'No connection. Try again when you have signal.';
     if (/unauthorized-domain/.test(code)) return 'This web address is not allowed to sign in yet. In Firebase: Authentication → Settings → Authorized domains → add ' + location.hostname + '.';
+    if (/configuration-not-found/.test(code)) return 'Sign-in is not set up in Firebase yet. In the Firebase console: Authentication → Get started → Google → Enable.';
     if (/operation-not-allowed/.test(code)) return 'Google sign-in is not turned on yet. In Firebase: Authentication → Sign-in method → Google → Enable.';
     if (/permission-denied/.test(code)) return 'The shared trip refused this. The trip may be closed, or the Firebase rules are not published yet.';
     if (/not-found/.test(code)) return 'That trip no longer exists.';

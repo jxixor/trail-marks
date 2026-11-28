@@ -104,6 +104,7 @@ button { cursor: pointer; touch-action: manipulation; }
 .tripbar[data-code="pending"] .tripbar-status, .tripbar[data-code="offline"] .tripbar-status { color: var(--warn); }
 .tripbar[data-code="error"] .tripbar-status { color: var(--bad); }
 #mark:disabled { opacity: .45; }
+.msg.notice { color: var(--ink); font-weight: 600; border-left: 3px solid var(--blaze); padding-left: 8px; }
 .who { flex: 1 1 100%; font-size: .92rem; overflow-wrap: anywhere; }
 .members { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: .92rem; color: var(--muted); }
 .members b { color: var(--ink); }
@@ -507,7 +508,8 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     // Account
     if (!S.ready) p.appendChild(para('Sharing is not available right now. Open the app once with signal to turn it on.'));
     else if (S.user) p.appendChild(h('div', { class: 'row' }, [h('span', { class: 'who', text: 'Signed in as ' + S.user.name + (S.user.email ? ' (' + S.user.email + ')' : '') }), btn('Sign out', '', function () { Sync.signOut(); })]));
-    else p.appendChild(h('div', { class: 'row' }, [btn('Sign in with Google', 'solid', function () { doSignIn(); })]));
+    else p.appendChild(h('div', { class: 'row' }, [btn('Sign in with Google', 'solid', function () { tripMsg = 'Opening Google sign-in…'; renderTrip(); doSignIn(); })]));
+    if (tripMsg) p.appendChild(h('div', { class: 'msg notice', role: 'status', text: tripMsg }));
 
     // Sharing
     if (!shared) {
@@ -578,7 +580,6 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
       say('Joining…');
       Sync.join(id).then(function (t) { openTrip(t.id); }, function (e) { say(e.message); });
     })]));
-    p.appendChild(h('div', { class: 'msg', role: 'status', text: tripMsg }));
     if (focusId && $(focusId)) $(focusId).focus();
   }
   // Shown when the app is opened from an invite link.
