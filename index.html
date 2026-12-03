@@ -74,9 +74,9 @@ button { cursor: pointer; touch-action: manipulation; }
 .coords small { display: block; font: 400 .85rem var(--font); color: var(--muted); margin-top: 2px; }
 
 /* Mark button */
-.mark-wrap { display: flex; justify-content: center; padding-block: 8px; }
+.mark-wrap { display: flex; justify-content: center; padding-block: 20px 8px; }
 #mark {
-  width: min(64vw, 260px); aspect-ratio: 1; border-radius: 50%;
+  width: min(78vw, 320px); aspect-ratio: 1; border-radius: 50%;
   border: 0; background: var(--blaze); color: var(--blaze-ink);
   font-size: 2.2rem; font-weight: 800; letter-spacing: .06em;
   box-shadow: 0 6px 0 color-mix(in srgb, var(--blaze) 60%, #000), 0 14px 28px rgb(0 0 0 / .25);
@@ -95,14 +95,15 @@ button { cursor: pointer; touch-action: manipulation; }
 .chip[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
 
 /* Toolbar + panels */
-.tripbar { width: 100%; text-align: left; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }
-.tripbar[aria-expanded="true"] { border-color: var(--ink); }
-.tripbar-name { font-weight: 700; font-size: 1.05rem; overflow-wrap: anywhere; }
+.top { display: flex; gap: 8px; align-items: stretch; }
+.tripbar { flex: 1; min-width: 0; min-height: 54px; text-align: left; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; display: flex; flex-direction: column; justify-content: center; gap: 2px; color: var(--ink); }
+.tripbar[aria-expanded="true"], .gear[aria-expanded="true"] { border-color: var(--ink); }
+.gear { flex: 0 0 54px; border-radius: 12px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); display: flex; align-items: center; justify-content: center; }
+.more { display: flex; flex-direction: column; gap: 16px; }
+.pick { display: flex; flex-direction: column; gap: 8px; }
+.pick .btn { justify-content: flex-start; text-align: left; }
+.tripbar-name { font-weight: 700; font-size: 1.2rem; overflow-wrap: anywhere; }
 .tripbar-name::after { content: " ▾"; color: var(--muted); font-weight: 400; }
-.tripbar-status { font-size: .86rem; color: var(--muted); }
-.tripbar[data-code="ok"] .tripbar-status { color: var(--good); }
-.tripbar[data-code="pending"] .tripbar-status, .tripbar[data-code="offline"] .tripbar-status { color: var(--warn); }
-.tripbar[data-code="error"] .tripbar-status { color: var(--bad); }
 #mark:disabled { opacity: .45; }
 .msg.notice { color: var(--ink); font-weight: 600; border-left: 3px solid var(--blaze); padding-left: 8px; }
 .who { flex: 1 1 100%; font-size: .92rem; overflow-wrap: anywhere; }
@@ -165,15 +166,15 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
 </head>
 <body>
 <main>
-  <section class="gps" aria-live="polite">
-    <h1>Trail Marks</h1>
-    <div class="gps-state" id="gpsState" data-q="wait"><span class="dot"></span><span id="gpsText">Finding GPS…</span></div>
-    <div class="coords" id="coords" style="flex-basis:100%">—<small id="coordsSub">Allow location when asked. GPS works without cell signal.</small></div>
-  </section>
-
+  <!-- The main page is only this: the trip name (tap to choose or add a trip), the settings icon, and the big button. -->
+  <header class="top">
+    <button class="tripbar" type="button" id="tripBtn" aria-expanded="false" aria-controls="pickPanel"><span class="tripbar-name" id="tripName"></span></button>
+    <button class="gear" type="button" id="moreBtn" aria-expanded="false" aria-controls="more" aria-label="Settings and tools">
+      <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.56-1.11 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.03z"/></svg>
+    </button>
+  </header>
   <section class="panel" id="joinPanel" hidden></section>
-  <button class="tripbar" type="button" id="tripBtn" aria-expanded="false"><span class="tripbar-name" id="tripName"></span><span class="tripbar-status" id="tripStatus"></span></button>
-  <section class="panel" id="tripPanel" hidden></section>
+  <section class="panel" id="pickPanel" hidden></section>
 
   <div class="mark-wrap">
     <button id="mark" type="button" aria-label="Mark this moment">MARK<small id="markSub">time + location</small></button>
@@ -184,6 +185,14 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     <div class="voice" id="voiceBar" hidden><span class="recdot"></span><span id="voiceText"></span><button class="chip" type="button" id="voiceStop">Stop</button></div>
     <div class="heard" id="voiceHeard" hidden></div>
     <div class="chips" id="justChips"></div>
+  </section>
+
+  <!-- Everything else lives behind the settings icon. -->
+  <div class="more" id="more" hidden>
+  <section class="gps" aria-live="polite">
+    <h1>Trail Marks</h1>
+    <div class="gps-state" id="gpsState" data-q="wait"><span class="dot"></span><span id="gpsText">Finding GPS…</span></div>
+    <div class="coords" id="coords" style="flex-basis:100%">—<small id="coordsSub">Allow location when asked. GPS works without cell signal.</small></div>
   </section>
 
   <section class="route" id="route" data-on="false">
@@ -232,7 +241,10 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     <div class="msg" id="expMsg" role="status"></div>
   </section>
 
+  <section class="panel" id="tripPanel"></section>
+
   <section id="logWrap"></section>
+  </div>
 </main>
 
 <button id="slate" type="button" hidden aria-label="Close sync slate">
@@ -554,13 +566,13 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     trip = TM.trips.cur();
     var S = Sync.state, s = Sync.status(), shared = !!trip.cloudId, mine = !shared || (S.user && trip.ownerId === S.user.uid);
     $('tripName').textContent = trip.name + (trip.closed ? ' (closed)' : '');
-    $('tripStatus').textContent = s.text; $('tripBtn').dataset.code = s.code;
+    $('tripBtn').dataset.code = s.code;
     $('mark').disabled = !!trip.closed;
     if (trip.closed) $('markSub').textContent = 'this trip is closed';
     var p = $('tripPanel');
-    if (p.hidden) return;
+    if ($('more').hidden) return;
     var keep = {}, focusId = document.activeElement && document.activeElement.id;
-    ['tripRename', 'newTripName', 'joinCode', 'inviteEmail', 'driveLink'].forEach(function (id) { if ($(id)) keep[id] = $(id).value; });
+    ['tripRename', 'inviteEmail', 'driveLink'].forEach(function (id) { if ($(id)) keep[id] = $(id).value; });
     p.textContent = '';
     function field(id, label, value, placeholder) {
       var input = h('input', { id: id, type: 'text', maxlength: '80', placeholder: placeholder || '', autocomplete: 'off' });
@@ -700,25 +712,45 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     }, '')]));
     if (driveMsg) p.appendChild(h('div', { class: 'msg notice', role: 'status', text: driveMsg }));
 
-    // Other trips
-    var rest = TM.trips.all().filter(function (t) { return t.id !== trip.id; });
-    p.appendChild(h('h2', { text: 'Other trips' }));
-    if (rest.length) p.appendChild(h('div', { class: 'row' }, rest.map(function (t) { return btn('Open ' + t.name + (t.closed ? ' (closed)' : ''), '', function () { openTrip(t.id); }); })));
-    p.appendChild(field('newTripName', 'Start a new trip', '', 'Trip name, for example Moab 2026'));
-    p.appendChild(h('div', { class: 'row' }, [btn('Create trip', '', function () {
-      var name = $('newTripName').value.trim();
-      if (!name) { say('Give the trip a name first.'); return; }
-      openTrip(TM.trips.add({ name: name }).id);
-    })]));
-    p.appendChild(field('joinCode', 'Join a trip', '', 'Paste the invite link'));
-    p.appendChild(h('div', { class: 'row' }, [btn('Join trip', '', function () {
-      var id = Sync.parseInvite($('joinCode').value);
-      if (!id) { say('That does not look like an invite link.'); return; }
-      say('Joining…');
-      Sync.join(id).then(function (t) { openTrip(t.id); }, function (e) { say(e.message); });
-    })]));
     if (S.appOwner) renderClean(p);
     if (focusId && $(focusId)) $(focusId).focus();
+  }
+  // The trip picker under the trip name: choose a trip, start a new one, or join one from an invite link.
+  var pickMsg = '';
+  function renderPick() {
+    var p = $('pickPanel');
+    if (p.hidden) return;
+    var keep = {};
+    ['newTripName', 'joinCode'].forEach(function (id) { if ($(id)) keep[id] = $(id).value; });
+    p.textContent = '';
+    function field(id, label, placeholder) {
+      var input = h('input', { id: id, type: 'text', maxlength: id === 'joinCode' ? '200' : '80', placeholder: placeholder, autocomplete: 'off' });
+      input.value = keep[id] || '';
+      return h('label', { class: 'field', for: id }, [h('span', { text: label }), input]);
+    }
+    p.appendChild(h('h2', { text: 'Trips' }));
+    p.appendChild(h('div', { class: 'pick' }, TM.trips.all().map(function (t) {
+      var here = t.id === trip.id, b = btn((here ? '✓ ' : '') + t.name + (t.closed ? ' (closed)' : ''), here ? 'solid' : '', function () { if (here) togglePick(false); else openTrip(t.id); });
+      if (here) b.setAttribute('aria-current', 'true');
+      return b;
+    })));
+    p.appendChild(field('newTripName', 'Start a new trip', 'Trip name, for example Moab 2026'));
+    p.appendChild(h('div', { class: 'row' }, [btn('Create trip', '', function () {
+      var name = $('newTripName').value.trim();
+      if (!name) { pickMsg = 'Give the trip a name first.'; renderPick(); return; }
+      openTrip(TM.trips.add({ name: name }).id);
+    })]));
+    p.appendChild(field('joinCode', 'Join a trip', 'Paste the invite link'));
+    p.appendChild(h('div', { class: 'row' }, [btn('Join trip', '', function () {
+      var id = Sync.parseInvite($('joinCode').value);
+      if (!id) { pickMsg = 'That does not look like an invite link.'; renderPick(); return; }
+      pickMsg = 'Joining…'; renderPick();
+      Sync.join(id).then(function (t) { openTrip(t.id); }, function (e) { pickMsg = e.message + (Sync.state.user ? '' : ' Sign-in is under the settings icon.'); renderPick(); });
+    })]));
+    if (pickMsg) p.appendChild(h('div', { class: 'msg notice', role: 'status', text: pickMsg }));
+  }
+  function togglePick(show) {
+    $('pickPanel').hidden = !show; $('tripBtn').setAttribute('aria-expanded', String(show)); pickMsg = ''; renderPick();
   }
   // Shown when the app is opened from an invite link.
   function renderJoin() {
@@ -814,6 +846,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     if (kind === 'restoreTrack') { track = data; save(KT, track); showRoute(); }
     if (kind === 'auth') { joinMsg = ''; tripMsg = ''; driveMsg = ''; folderMsg = ''; clean = { list: null, msg: '', busy: false, openId: null, shots: null }; }
     renderTrip(); renderJoin();
+    if (kind === 'trips') renderPick();
     if (kind !== 'status') render();
   }
 
@@ -914,8 +947,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   document.querySelectorAll('.tool[data-panel]').forEach(function (btn) {
     btn.addEventListener('click', function () {
       var target = $(btn.dataset.panel), show = target.hidden;
-      document.querySelectorAll('.panel:not(#joinPanel)').forEach(function (p) { p.hidden = true; });
-      $('tripBtn').setAttribute('aria-expanded', 'false');
+      document.querySelectorAll('#videoPanel, #exportPanel').forEach(function (p) { p.hidden = true; });
       document.querySelectorAll('.tool[data-panel]').forEach(function (b) { b.setAttribute('aria-expanded', 'false'); });
       target.hidden = !show; btn.setAttribute('aria-expanded', String(show));
     });
@@ -1010,10 +1042,11 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   $('impRoute').addEventListener('click', function () { if (trip.closed) { $('expMsg').textContent = 'This trip is closed.'; return; } $('impRouteFile').click(); });
   $('impRouteFile').addEventListener('change', function () { if (this.files[0]) importRoute(this.files[0]); this.value = ''; });
   $('tripBtn').addEventListener('click', function () {
-    var p = $('tripPanel'), show = p.hidden;
-    document.querySelectorAll('.panel:not(#joinPanel)').forEach(function (x) { x.hidden = true; });
-    document.querySelectorAll('.tool[data-panel]').forEach(function (b) { b.setAttribute('aria-expanded', 'false'); });
-    p.hidden = !show; $('tripBtn').setAttribute('aria-expanded', String(show)); tripMsg = ''; renderTrip();
+    togglePick($('pickPanel').hidden);
+  });
+  $('moreBtn').addEventListener('click', function () {
+    var m = $('more'), show = m.hidden;
+    m.hidden = !show; $('moreBtn').setAttribute('aria-expanded', String(show)); tripMsg = ''; renderTrip();
   });
   window.addEventListener('online', function () { renderTrip(); Sync.touch(true); });
   window.addEventListener('offline', renderTrip);
