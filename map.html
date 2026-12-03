@@ -682,7 +682,13 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
         h('br'), 'Shared by ' + m.by + (m.kind === 'photo' ? ' at reduced size.' : '.'),
         h('br'), m.lat == null ? 'No location was shared with it.' : 'Shown where it was taken.'
       ]),
-      m.mine && canShare() ? h('div', { class: 'row' }, [h('button', { class: 'btn', type: 'button', text: 'Stop sharing', onclick: function () { Sync.unsharePhoto(m.id); sel = null; } })]) : null
+      m.mine && canShare() ? h('div', { class: 'row' }, [h('button', { class: 'btn', type: 'button', text: 'Stop sharing', onclick: function () { Sync.unsharePhoto(m.id); sel = null; } })]) : null,
+      // The app owner can delete anyone's shared photo (second tap confirms).
+      !m.mine && Sync.state.appOwner && trip.cloudId ? h('div', { class: 'row' }, [h('button', { class: 'btn', type: 'button', text: 'Delete for everyone', onclick: function (e) {
+        var b = e.currentTarget;
+        if (!b.dataset.armed) { b.dataset.armed = '1'; b.textContent = 'Tap again to delete it for everyone'; setTimeout(function () { delete b.dataset.armed; b.textContent = 'Delete for everyone'; }, 4000); return; }
+        Sync.deletePhoto(trip.cloudId, m.id).then(function () { sel = null; say(m.name + ' deleted from the shared trip.'); }, function (er) { say(er.message); });
+      } })]) : null
     ]);
   }
 

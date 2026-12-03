@@ -111,6 +111,9 @@ button { cursor: pointer; touch-action: manipulation; }
 .members li { display: flex; align-items: center; gap: 8px; }
 .person { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .btn.small { flex: 0 0 auto; min-height: 38px; padding: 0 10px; font-size: .85rem; }
+.shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; }
+.shots figure { margin: 0; display: flex; flex-direction: column; gap: 4px; font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
+.shots img, .shots .noimg { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 8px; background: var(--line); display: block; }
 .by { color: var(--blaze); }
 .route { display: flex; align-items: center; gap: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
 .route-text { flex: 1; min-width: 0; font-size: .9rem; color: var(--muted); }
@@ -489,6 +492,61 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   function say(text) { tripMsg = text || ''; renderTrip(); }
   function btn(text, cls, fn) { return h('button', { class: 'btn' + (cls ? ' ' + cls : ''), type: 'button', text: text, onclick: fn }); }
   function para(text) { return h('p', { text: text }); }
+  // A destructive button that acts on the second tap.
+  function twoTapBtn(label, confirm, fn, cls) {
+    return btn(label, (cls == null ? 'small ' : cls) + 'danger', function (e) {
+      var b = e.currentTarget;
+      if (!b.dataset.armed) { b.dataset.armed = '1'; b.textContent = confirm; setTimeout(function () { delete b.dataset.armed; b.textContent = label; }, 4000); return; }
+      fn();
+    });
+  }
+  // Clean up: shown to the app owner only. list = every shared trip; shots = the shared photos of the trip being looked at.
+  var clean = { list: null, msg: '', busy: false, openId: null, shots: null };
+  function cleanSay(text) { clean.msg = text || ''; renderTrip(); }
+  function cleanLoad() {
+    clean.busy = true; cleanSay('Loading every shared trip…');
+    return Sync.allTrips().then(function (list) { clean.list = list; clean.busy = false; cleanSay(list.length ? '' : 'There are no shared trips.'); },
+      function (e) { clean.busy = false; cleanSay(e.message); });
+  }
+  function cleanShots(id) {
+    if (clean.openId === id) { clean.openId = null; clean.shots = null; renderTrip(); return; }
+    clean.openId = id; clean.shots = null; renderTrip();
+    Sync.tripPhotos(id).then(function (shots) { if (clean.openId === id) { clean.shots = shots; renderTrip(); } }, function (e) { clean.openId = null; cleanSay(e.message); });
+  }
+  function renderClean(p) {
+    p.appendChild(h('h2', { text: 'Clean up (app owner only)' }));
+    p.appendChild(para('Only you see this. It deletes from the shared copy for everyone, and it cannot be undone. People keep their own marks and route on their own phones.'));
+    p.appendChild(h('div', { class: 'row' }, [btn(clean.list ? 'Refresh the list' : 'Show every shared trip', '', function () { if (!clean.busy) cleanLoad(); })]));
+    if (clean.msg) p.appendChild(h('div', { class: 'msg notice', role: 'status', text: clean.msg }));
+    if (!clean.list) return;
+    p.appendChild(h('ul', { class: 'members' }, clean.list.map(function (t) {
+      var facts = ' · by ' + (t.mine ? 'you' : t.ownerName) + ' · ' + t.people + (t.people === 1 ? ' person' : ' people') +
+        (t.createdAt ? ' · ' + TM.fmtDate(t.createdAt) : '') + (t.closed ? ' · closed' : '') + (t.here ? ' · on this phone' : '');
+      var del = twoTapBtn('Delete trip', 'Tap again: deletes it for everyone', function () {
+        if (clean.busy) return;
+        clean.busy = true; saveTrack();
+        Sync.deleteTrip(t.cloudId, function (step) { cleanSay('“' + t.name + '”: ' + step); }).then(function (n) {
+          clean.busy = false; clean.list = clean.list.filter(function (x) { return x !== t; });
+          if (clean.openId === t.cloudId) { clean.openId = null; clean.shots = null; }
+          cleanSay('Deleted “' + t.name + '” and ' + n + (n === 1 ? ' item' : ' items') + ' in it.'); render();
+        }, function (e) { clean.busy = false; cleanSay('“' + t.name + '” was not fully deleted. ' + e.message); });
+      });
+      var li = h('li', {}, [h('span', { class: 'person' }, [h('b', { text: t.name }), h('span', { text: facts })]),
+        btn(clean.openId === t.cloudId ? 'Hide photos' : 'Photos', 'small', function () { cleanShots(t.cloudId); }), del]);
+      if (clean.openId !== t.cloudId) return li;
+      var body = !clean.shots ? para('Loading shared photos…') : !clean.shots.length ? para('This trip has no shared photos.')
+        : h('div', { class: 'shots' }, clean.shots.map(function (s) {
+          return h('figure', {}, [
+            s.thumb ? h('img', { src: s.thumb, alt: s.name }) : h('span', { class: 'noimg' }),
+            h('figcaption', { text: s.name + ' · ' + s.by + (s.kind === 'video' ? ' · clip still' : '') }),
+            twoTapBtn('Delete', 'Tap again', function () {
+              Sync.deletePhoto(t.cloudId, s.id).then(function () { clean.shots = (clean.shots || []).filter(function (x) { return x !== s; }); cleanSay('Deleted ' + s.name + '.'); }, function (e) { cleanSay(e.message); });
+            })
+          ]);
+        }));
+      return h('li', { style: 'flex-direction: column; align-items: stretch;' }, [h('div', { style: 'display: flex; align-items: center; gap: 8px;' }, Array.prototype.slice.call(li.childNodes)), body]);
+    })));
+  }
   function doSignIn(after) {
     Sync.signIn().then(function () { if (after) after(); }, function (e) { tripMsg = joinMsg = e.message; renderTrip(); renderJoin(); });
   }
@@ -634,6 +692,12 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     p.appendChild(h('div', { class: 'row' }, [dsave,
       dinfo && dinfo.folderId ? h('a', { class: 'btn', href: 'https://drive.google.com/drive/folders/' + dinfo.folderId, target: '_blank', rel: 'noopener', text: 'Open folder' }) : null]));
     if (!S.user) p.appendChild(para('Sign in with Google first.'));
+    if (S.appOwner && dinfo && dinfo.folderId) p.appendChild(h('div', { class: 'row' }, [twoTapBtn('Move my Drive copy to the trash', 'Tap again: moves the folder to the Drive trash', function () {
+      if (driveBusy) return;
+      driveBusy = true; driveMsg = 'Moving your Drive copy to the trash…'; renderTrip();
+      Sync.driveToken().then(function (token) { return Drive.trash(token, trip.id); }).then(function () { driveMsg = 'Your Drive copy is in the Google Drive trash. Google keeps it there for 30 days.'; },
+        function (e) { driveMsg = e.message; }).then(function () { driveBusy = false; renderTrip(); });
+    }, '')]));
     if (driveMsg) p.appendChild(h('div', { class: 'msg notice', role: 'status', text: driveMsg }));
 
     // Other trips
@@ -653,6 +717,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
       say('Joining…');
       Sync.join(id).then(function (t) { openTrip(t.id); }, function (e) { say(e.message); });
     })]));
+    if (S.appOwner) renderClean(p);
     if (focusId && $(focusId)) $(focusId).focus();
   }
   // Shown when the app is opened from an invite link.
@@ -747,7 +812,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
       save(KM, marks); save(KS, st);
     }
     if (kind === 'restoreTrack') { track = data; save(KT, track); showRoute(); }
-    if (kind === 'auth') { joinMsg = ''; tripMsg = ''; driveMsg = ''; folderMsg = ''; }
+    if (kind === 'auth') { joinMsg = ''; tripMsg = ''; driveMsg = ''; folderMsg = ''; clean = { list: null, msg: '', busy: false, openId: null, shots: null }; }
     renderTrip(); renderJoin();
     if (kind !== 'status') render();
   }

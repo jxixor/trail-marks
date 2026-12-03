@@ -212,6 +212,84 @@ var Sync = (function () {
       }));
     }).catch(function (e) { throw new Error(explain(e)); });
   }
+  /* ---------- App owner: clean up (see firestore.rules) ---------- */
+  // Only the app owner passes the rules for these. Everything here deletes from the shared copy for everyone;
+  // each person's own marks and route stay on their own phone.
+  function ownerOnly() { need(); if (!S.appOwner) throw new Error('Only the app owner can use Clean up.'); }
+  function fromServer(q) {
+    return withTimeout(q.get({ source: 'server' }), 20000, 'No connection. Clean up needs signal.').catch(function (e) { throw new Error(explain(e)); });
+  }
+  function deleteRefs(refs) {
+    var jobs = [];
+    for (var i = 0; i < refs.length; i += 400) { var b = db.batch(); refs.slice(i, i + 400).forEach(function (r) { b.delete(r); }); jobs.push(b.commit()); }
+    return withTimeout(Promise.all(jobs), 60000, 'No connection. Nothing more was deleted; try again with signal.').catch(function (e) { throw new Error(explain(e)); });
+  }
+  // Every shared trip in the app, newest first.
+  function allTrips() {
+    try { ownerOnly(); } catch (e) { return Promise.reject(e); }
+    return fromServer(db.collection('trips')).then(function (snap) {
+      var list = [];
+      snap.forEach(function (doc) {
+        var d = doc.data();
+        list.push({ cloudId: doc.id, name: d.name || '(no name)', ownerName: d.ownerName || 'Someone', mine: d.ownerId === S.user.uid,
+          people: (d.memberIds || []).length, closed: !!d.closed, createdAt: d.createdAt || 0, here: !!TM.trips.byCloud(doc.id) });
+      });
+      return list.sort(function (a, b) { return b.createdAt - a.createdAt; });
+    });
+  }
+  // The shared photos and clip stills of any trip (cards with thumbnails).
+  function tripPhotos(cloudId) {
+    try { ownerOnly(); } catch (e) { return Promise.reject(e); }
+    return fromServer(db.collection('trips').doc(cloudId).collection('photos')).then(function (snap) {
+      var list = [];
+      snap.forEach(function (doc) {
+        var d = doc.data();
+        list.push({ id: doc.id, by: d.by || 'Someone', name: d.name || 'Photo', kind: d.kind === 'video' ? 'video' : 'photo', t: d.t, thumb: thumbUrl(doc.id, d.thumb) });
+      });
+      return list.sort(function (a, b) { return a.t - b.t; });
+    });
+  }
+  // Deletes one shared photo (its card and the picture) from any trip, whoever shared it.
+  function deletePhoto(cloudId, id) {
+    try { ownerOnly(); } catch (e) { return Promise.reject(e); }
+    var ref = db.collection('trips').doc(cloudId);
+    return deleteRefs([ref.collection('photos').doc(id), ref.collection('images').doc(id)]).then(function () {
+      if (thumbUrls[id]) { URL.revokeObjectURL(thumbUrls[id]); delete thumbUrls[id]; }
+    });
+  }
+  // Deletes a whole shared trip: its photos, pictures, marks and routes, then the trip itself.
+  function deleteTrip(cloudId, onStep) {
+    try { ownerOnly(); } catch (e) { return Promise.reject(e); }
+    var ref = db.collection('trips').doc(cloudId), step = onStep || function () {}, count = 0;
+    function sweep(name) {
+      return fromServer(ref.collection(name)).then(function (snap) {
+        var refs = []; snap.forEach(function (d) { refs.push(d.ref); });
+        count += refs.length;
+        return deleteRefs(refs);
+      });
+    }
+    step('Deleting shared photos…');
+    // Pictures are deleted by the id of their card first, so they are not downloaded just to be deleted.
+    return fromServer(ref.collection('photos')).then(function (snap) {
+      var refs = []; snap.forEach(function (d) { refs.push(d.ref, ref.collection('images').doc(d.id)); });
+      count += snap.size;
+      return deleteRefs(refs);
+    }).then(function () { return sweep('images'); })
+      .then(function () { step('Deleting marks…'); return sweep('marks'); })
+      .then(function () { step('Deleting routes…'); return sweep('routes'); })
+      .then(function () { step('Deleting the trip…'); return deleteRefs([ref]); })
+      .then(function () {
+        // A copy of the trip on this phone goes back to "only on this phone", with its marks and route untouched.
+        var local = TM.trips.byCloud(cloudId);
+        if (local) {
+          var now = TM.trips.update(local.id, { cloudId: null, ownerId: null });
+          try { ['tm.sent:', 'tm.rsent:', 'tm.others:'].forEach(function (k) { localStorage.removeItem(k + local.id); }); } catch (e) {}
+          if (trip && trip.id === local.id) { trip = now; S.error = ''; restart(); }
+          cb('trips');
+        }
+        return count;
+      });
+  }
   function inviteUrl(t) { return location.origin + location.pathname.replace(/[^/]*$/, '') + '?join=' + t.cloudId; }
 
   /* ---------- Live sync for the open trip ---------- */
@@ -225,7 +303,7 @@ var Sync = (function () {
     var ref = db.collection('trips').doc(trip.cloudId), me = S.user.uid;
 
     unsub.push(ref.onSnapshot(function (snap) {
-      if (!snap.exists) { if (!snap.metadata.fromCache && !snap.metadata.hasPendingWrites) { S.error = 'This shared trip was deleted by its organizer. Your own marks are still on this phone.'; cb('status'); } return; }
+      if (!snap.exists) { if (!snap.metadata.fromCache && !snap.metadata.hasPendingWrites) { S.error = 'This shared trip was deleted. Your own marks are still on this phone.'; cb('status'); } return; }
       var d = snap.data();
       if (!snap.metadata.hasPendingWrites) S.error = '';
       trip = TM.trips.update(trip.id, { name: d.name, closed: !!d.closed, ownerId: d.ownerId, driveFolder: d.driveFolder || null }) || trip;
@@ -402,6 +480,6 @@ var Sync = (function () {
     return { code: 'ok', text: 'Shared · up to date' };
   }
 
-  return { apiKey: CONFIG.apiKey, sharePhoto: sharePhoto, unsharePhoto: unsharePhoto, photoFull: photoFull, driveToken: driveToken, invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
+  return { allTrips: allTrips, tripPhotos: tripPhotos, deletePhoto: deletePhoto, deleteTrip: deleteTrip, apiKey: CONFIG.apiKey, sharePhoto: sharePhoto, unsharePhoto: unsharePhoto, photoFull: photoFull, driveToken: driveToken, invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
     peek: peek, join: join, myTrips: myTrips, updateTrip: updateTrip, inviteUrl: inviteUrl, attach: attach, touch: touch, status: status };
 })();

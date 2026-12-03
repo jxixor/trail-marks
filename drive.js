@@ -97,6 +97,14 @@ var Drive = (function () {
     });
   }
   function info(tripId) { return TM.load('tm.drive:' + tripId, null); }
+  // Moves the trip's saved folder to the Drive trash (Drive keeps it there for 30 days) and forgets it on this phone.
+  function trash(token, tripId) {
+    var key = 'tm.drive:' + tripId, st = TM.load(key, null);
+    if (!st || !st.folderId) return Promise.resolve(false);
+    return call(token, API + '/' + st.folderId, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: true }) })
+      .catch(function (e) { if (e.status !== 404) throw e; })      // already gone from Drive
+      .then(function () { try { localStorage.removeItem(key); } catch (e) {} return true; });
+  }
 
   /* ---------- The trip's photo folder: a normal Drive folder shared as "anyone with the link can view" ---------- */
   function parseFolder(text) {
@@ -164,5 +172,5 @@ var Drive = (function () {
   }
   function fetchBlob(id, key) { return fetch(mediaUrl(id, key)).then(function (res) { return res.ok ? res.blob() : null; }, function () { return null; }); }
 
-  return { save: save, info: info, parseFolder: parseFolder, checkFolder: checkFolder, listFolder: listFolder, mediaUrl: mediaUrl, thumb: thumb, viewUrl: viewUrl, folderUrl: folderUrl, reader: reader, fetchBlob: fetchBlob };
+  return { save: save, info: info, trash: trash, parseFolder: parseFolder, checkFolder: checkFolder, listFolder: listFolder, mediaUrl: mediaUrl, thumb: thumb, viewUrl: viewUrl, folderUrl: folderUrl, reader: reader, fetchBlob: fetchBlob };
 })();
