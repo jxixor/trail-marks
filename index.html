@@ -164,7 +164,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
 .empty b { color: var(--ink); display: block; margin-bottom: 4px; }
 
 /* Slate: full-screen clock to film with the camera */
-#gate { position: fixed; inset: 0; z-index: 30; background: var(--bg); overflow: auto; display: flex; align-items: center; justify-content: center; padding: 24px; }
+#gate, #lock { position: fixed; inset: 0; z-index: 30; background: var(--bg); overflow: auto; display: flex; align-items: center; justify-content: center; padding: 24px; }
 .gate-box { width: 100%; max-width: 420px; display: flex; flex-direction: column; gap: 14px; }
 .gate-box h1 { margin: 0; font-size: 1.6rem; }
 .gate-box p { margin: 0; color: var(--muted); }
@@ -271,6 +271,18 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     </label>
     <button class="btn" type="button" id="gateGo">Continue with this name</button>
     <div class="msg notice" id="gateMsg" role="status" hidden></div>
+  </div>
+</section>
+
+<!-- One device per Google account: shown when this account is already in use on another device. -->
+<section id="lock" hidden aria-labelledby="lockTitle">
+  <div class="gate-box">
+    <h1 id="lockTitle">This account is in use on another device</h1>
+    <p id="lockText"></p>
+    <p>A Google account works on one device at a time, so your marks and route stay in one piece.</p>
+    <button class="btn solid" type="button" id="lockTake">Use this device instead</button>
+    <button class="btn" type="button" id="lockOut">Sign out here</button>
+    <div class="msg notice" id="lockMsg" role="status" hidden></div>
   </div>
 </section>
 
@@ -428,6 +440,19 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     save('tm.name', name); showGate(); render(); renderTrip();
   }
   $('gateGo').addEventListener('click', gateGo);
+  // One device per Google account (see sync.js).
+  function showLock(msg) {
+    var d = Sync.state.device, on = !!Sync.state.user && d.state === 'other';
+    $('lock').hidden = !on;
+    if (!on) return;
+    $('lockText').textContent = (Sync.state.user.email || 'This Google account') + ' is signed in on your ' + d.label + (d.at ? ', since ' + fmtLocal(d.at) : '') + '.';
+    $('lockMsg').hidden = !msg; $('lockMsg').textContent = msg || '';
+  }
+  $('lockTake').addEventListener('click', function () {
+    showLock('Moving the account to this device…');
+    Sync.useThisDevice().then(function () {}, function (e) { showLock(e.message); });
+  });
+  $('lockOut').addEventListener('click', function () { Sync.signOut(); });
   $('gateName').addEventListener('keydown', function (e) { if (e.key === 'Enter') gateGo(); });
 
   /* ---------- Marking ---------- */
@@ -996,7 +1021,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     if (kind === 'restoreTrack') { track = data; save(KT, track); showRoute(); }
     if (kind === 'auth') { clearTimeout(gateWait); if (Sync.state.user) save('tm.name', Sync.state.user.name); showGate(); }
     if (kind === 'auth') { joinMsg = ''; tripMsg = ''; driveMsg = ''; folderMsg = ''; clean = { list: null, msg: '', busy: false, openId: null, shots: null }; }
-    renderTrip(); renderJoin(); renderSetup();
+    showLock(); renderTrip(); renderJoin(); renderSetup();
     if (kind === 'trips') renderPick();
     if (kind !== 'status') render();
   }
@@ -1202,7 +1227,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   window.addEventListener('online', function () { renderTrip(); Sync.touch(true); });
   window.addEventListener('offline', renderTrip);
   Sync.init(onSync); Sync.attach(trip, ownData);
-  window.__tm = { Sync: Sync };
+  window.__tm = { Sync: Sync, refresh: onSync };
   if (Sync.state.ready && !load('tm.name', '')) gateWait = setTimeout(showGate, 2500); else showGate();
   var firstMsg = load('tm.setupMsg', ''); if (firstMsg) { setupMsg = firstMsg; try { localStorage.removeItem('tm.setupMsg'); } catch (e) {} }
   render(); renderTrip(); renderJoin(); renderSetup(); showRoute(); showVoiceRow(); startGps();

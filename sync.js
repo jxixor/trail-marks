@@ -19,7 +19,8 @@ var Sync = (function () {
   var ROUTE_EVERY_MS = 60000;      // the unfinished route piece is re-sent at most this often
 
   var S = { ready: false, user: null, error: '', pending: 0, fromCache: true,
-    others: { marks: [], routes: [] }, members: [], invited: [], photos: [], appOwner: false };
+    others: { marks: [], routes: [] }, members: [], invited: [], photos: [], appOwner: false,
+    device: { state: 'unknown', label: '', at: 0 } };   // state: 'unknown' | 'ok' | 'other' (the account is in use on another device)
   var db = null, auth = null, cb = function () {}, trip = null, getOwn = null;
   var unsub = [], pushTimer = 0, lastRoutePush = 0, cloudMine = {}, markPending = 0, routePending = 0;
 
@@ -61,7 +62,7 @@ var Sync = (function () {
       auth.onAuthStateChanged(function (u) {
         S.user = u ? { uid: u.uid, name: u.displayName || (u.email || '').split('@')[0] || 'Someone', email: u.email || '' } : null;
         S.error = ''; S.appOwner = false; S.ownerKnown = false;
-        restart(); cb('auth');
+        watchDevice(); restart(); cb('auth');
         if (u) { myTrips().catch(function () {}); claimOwner(); }
       });
       auth.getRedirectResult().catch(fail);
@@ -99,6 +100,47 @@ var Sync = (function () {
     });
   }
   function signOut() { return S.ready ? auth.signOut() : Promise.resolve(); }
+
+  /* ---------- One device per Google account ---------- */
+  // Two devices on one account would overwrite each other's route and miss each other's edits, so only one
+  // device at a time syncs for an account. devices/{uid} names it; another device can take the account over.
+  var deviceUnsub = null;
+  function deviceId() {
+    var id = TM.load('tm.device', '');
+    if (!id) { id = Date.now().toString(36) + Math.random().toString(36).slice(2, 10); TM.save('tm.device', id); }
+    return id;
+  }
+  function deviceLabel() {
+    var ua = navigator.userAgent || '', kind = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : /Android/.test(ua) ? 'Android device' : /Macintosh/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows PC' : 'device';
+    var app = (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone;
+    return kind + (app ? ' (home-screen app)' : ' (browser)');
+  }
+  function watchDevice() {
+    if (deviceUnsub) { try { deviceUnsub(); } catch (e) {} deviceUnsub = null; }
+    S.device = { state: 'unknown', label: '', at: 0 };
+    var u = auth.currentUser;
+    if (!u) return;
+    var ref = db.collection('devices').doc(u.uid), mine = deviceId();
+    deviceUnsub = ref.onSnapshot({ includeMetadataChanges: true }, function (snap) {
+      if (auth.currentUser !== u) return;
+      var d = snap.exists ? snap.data() : null, was = S.device.state;
+      if (!d) {
+        // Nobody has the account yet. Only claim it on a real answer from the server, never from the offline copy.
+        if (!snap.metadata.fromCache) ref.set({ id: mine, label: deviceLabel(), at: Date.now() }).catch(function () {});
+        return;
+      }
+      S.device = { state: d.id === mine ? 'ok' : 'other', label: d.label || 'another device', at: d.at || 0 };
+      if (S.device.state === 'other') stop();
+      else if (was === 'other') restart();
+      if (was !== S.device.state) cb('device');
+    }, function () {});       // rules not published yet, or no connection: carry on as before
+  }
+  // Moves the account to this device. The device that had it stops syncing and shows a notice.
+  function useThisDevice() {
+    try { need(); } catch (e) { return Promise.reject(e); }
+    return withTimeout(db.collection('devices').doc(S.user.uid).set({ id: deviceId(), label: deviceLabel(), at: Date.now() }), 15000, 'No connection. Moving the account to this device needs signal.')
+      .catch(function (e) { throw new Error(explain(e)); });
+  }
   // Test hook for the local Firebase emulator only.
   function testSignIn(name) {
     return auth.signInWithCredential(firebase.auth.GoogleAuthProvider.credential(JSON.stringify({ sub: name, email: name + '@example.com', email_verified: true, name: name })));
@@ -299,7 +341,7 @@ var Sync = (function () {
     stop();
     cloudMine = {}; markPending = routePending = 0; S.pending = 0; S.members = []; S.invited = []; S.photos = [];
     S.others = trip ? TM.load('tm.others:' + trip.id, { marks: [], routes: [] }) : { marks: [], routes: [] };
-    if (!S.ready || !S.user || !trip || !trip.cloudId) return;
+    if (!S.ready || !S.user || !trip || !trip.cloudId || S.device.state === 'other') return;
     var ref = db.collection('trips').doc(trip.cloudId), me = S.user.uid;
 
     unsub.push(ref.onSnapshot(function (snap) {
@@ -430,7 +472,7 @@ var Sync = (function () {
   }
   function push(force) {
     clearTimeout(pushTimer); pushTimer = 0;
-    if (!S.ready || !S.user || !trip || !trip.cloudId || trip.closed || !getOwn) return;
+    if (!S.ready || !S.user || !trip || !trip.cloudId || trip.closed || !getOwn || S.device.state === 'other') return;
     var own = getOwn(), ref = db.collection('trips').doc(trip.cloudId), me = S.user;
     var sentKey = 'tm.sent:' + trip.id, sent = TM.load(sentKey, {}), ids = {}, changed = false;
     function retry(id) { return function (e) { var s = TM.load(sentKey, {}); delete s[id]; TM.save(sentKey, s); fail(e); }; }
@@ -473,6 +515,7 @@ var Sync = (function () {
     if (!trip || !trip.cloudId) return { code: 'local', text: 'Only on this phone' };
     if (!S.ready) return { code: 'off', text: 'Shared · sync unavailable until the app is opened with signal' };
     if (!S.user) return { code: 'out', text: 'Shared · sign in to sync' };
+    if (S.device.state === 'other') return { code: 'error', text: 'This Google account is in use on another device (' + S.device.label + '). Open the marker page to move it here.' };
     if (S.error) return { code: 'error', text: S.error };
     if (trip.closed) return { code: 'closed', text: 'Closed · nothing more can be added' };
     if (S.pending) return { code: 'pending', text: S.pending + (S.pending === 1 ? ' change' : ' changes') + ' waiting for signal' };
@@ -480,6 +523,6 @@ var Sync = (function () {
     return { code: 'ok', text: 'Shared · up to date' };
   }
 
-  return { allTrips: allTrips, tripPhotos: tripPhotos, deletePhoto: deletePhoto, deleteTrip: deleteTrip, apiKey: CONFIG.apiKey, sharePhoto: sharePhoto, unsharePhoto: unsharePhoto, photoFull: photoFull, driveToken: driveToken, invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
+  return { useThisDevice: useThisDevice, allTrips: allTrips, tripPhotos: tripPhotos, deletePhoto: deletePhoto, deleteTrip: deleteTrip, apiKey: CONFIG.apiKey, sharePhoto: sharePhoto, unsharePhoto: unsharePhoto, photoFull: photoFull, driveToken: driveToken, invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
     peek: peek, join: join, myTrips: myTrips, updateTrip: updateTrip, inviteUrl: inviteUrl, attach: attach, touch: touch, status: status };
 })();

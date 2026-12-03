@@ -10,6 +10,7 @@ rules_version = '2';
 //  - Members read everything in their trip and write only their own marks, route and shared photos.
 //  - The organizer can rename, close, invite, and remove people.
 //  - The app owner can also see and delete every trip and anything in it (the Clean up tools).
+//  - One Google account is used on one device at a time (devices/{uid} names the device that has it).
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -41,6 +42,15 @@ service cloud.firestore {
       allow create: if verified()
         && request.resource.data.uid == request.auth.uid
         && request.resource.data.keys().hasOnly(['uid', 'at']);
+    }
+
+    // Which device a Google account is being used on. Only that account reads or writes its own entry.
+    match /devices/{uid} {
+      allow read, delete: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['id', 'label', 'at'])
+        && request.resource.data.id is string && request.resource.data.id.size() <= 40
+        && request.resource.data.label is string && request.resource.data.label.size() <= 60;
     }
 
     // One document per invited email address. Having one lets that account create its own shared trips.
