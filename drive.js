@@ -157,7 +157,8 @@ var Drive = (function () {
     return { size: size, max: 16e6, read: function (a, b) {
       return fetch(mediaUrl(id, key), { headers: { Range: 'bytes=' + a + '-' + (b - 1) } }).then(function (res) {
         if (!res.ok) throw new Error('range read failed');
-        return res.arrayBuffer();
+        // A server that ignores Range answers 200 with the whole file: keep only the bytes asked for.
+        return res.arrayBuffer().then(function (buf) { return res.status === 206 ? buf : buf.slice(a, b); });
       });
     } };
   }
