@@ -5,6 +5,7 @@
 // Cloud layout:  trips/{tripId}                 name, ownerId, ownerName, memberIds[], members{uid:{name}}, closed
 //                trips/{tripId}/marks/{markId}  one mark, with uid + by (author name)
 //                trips/{tripId}/routes/{uid_i}  a piece of one person's route: pts = flat [t, lat, lon, alt, ...]
+//                trips/{tripId}/chat/{msgId}    one chat message: uid, by, text, t
 var Sync = (function () {
   'use strict';
   var CONFIG = {
@@ -20,7 +21,7 @@ var Sync = (function () {
 
   var S = { ready: false, user: null, error: '', pending: 0, fromCache: true,
     others: { marks: [], routes: [] }, members: [], invited: [], photos: [], appOwner: false,
-    device: { state: 'unknown', label: '', at: 0 } };   // state: 'unknown' | 'ok' | 'other' (the account is in use on another device)
+    device: { state: 'unknown', label: '', at: 0 }, chat: [], chatOff: false };   // state: 'unknown' | 'ok' | 'other' (the account is in use on another device)
   var db = null, auth = null, cb = function () {}, trip = null, getOwn = null;
   var unsub = [], pushTimer = 0, lastRoutePush = 0, cloudMine = {}, markPending = 0, routePending = 0;
 
@@ -244,7 +245,7 @@ var Sync = (function () {
     if (m && m.email) upd.invited = FV().arrayRemove(m.email);
     var ref = db.collection('trips').doc(trip.cloudId);
     return updateTrip(upd).then(function () {
-      return Promise.all(['marks', 'routes', 'photos', 'images'].map(function (c) {
+      return Promise.all(['marks', 'routes', 'photos', 'images', 'chat'].map(function (c) {
         return ref.collection(c).where('uid', '==', uid).get().then(function (snap) {
           var refs = []; snap.forEach(function (d) { refs.push(d.ref); });
           var jobs = [];
@@ -319,6 +320,7 @@ var Sync = (function () {
     }).then(function () { return sweep('images'); })
       .then(function () { step('Deleting marks…'); return sweep('marks'); })
       .then(function () { step('Deleting routes…'); return sweep('routes'); })
+      .then(function () { step('Deleting the chat…'); return sweep('chat'); })
       .then(function () { step('Deleting the trip…'); return deleteRefs([ref]); })
       .then(function () {
         // A copy of the trip on this phone goes back to "only on this phone", with its marks and route untouched.
@@ -339,7 +341,7 @@ var Sync = (function () {
   function stop() { unsub.forEach(function (u) { try { u(); } catch (e) {} }); unsub = []; }
   function restart() {
     stop();
-    cloudMine = {}; markPending = routePending = 0; S.pending = 0; S.members = []; S.invited = []; S.photos = [];
+    cloudMine = {}; markPending = routePending = 0; S.pending = 0; S.members = []; S.invited = []; S.photos = []; S.chat = []; S.chatOff = false;
     S.others = trip ? TM.load('tm.others:' + trip.id, { marks: [], routes: [] }) : { marks: [], routes: [] };
     if (!S.ready || !S.user || !trip || !trip.cloudId || S.device.state === 'other') return;
     var ref = db.collection('trips').doc(trip.cloudId), me = S.user.uid;
@@ -409,6 +411,16 @@ var Sync = (function () {
       S.photos = list; cb('photos');
     }, lost));
 
+    // Chat: the latest messages, live. A refusal here (rules not published yet) must not stop the rest of the trip.
+    unsub.push(ref.collection('chat').orderBy('t', 'desc').limit(200).onSnapshot({ includeMetadataChanges: true }, function (snap) {
+      var list = [];
+      snap.forEach(function (doc) {
+        var d = doc.data();
+        list.push({ id: doc.id, uid: d.uid, by: d.by || 'Someone', mine: d.uid === me, text: d.text || '', t: d.t || 0, pending: doc.metadata.hasPendingWrites });
+      });
+      S.chat = list.reverse(); S.chatOff = false; cb('chat');
+    }, function () { S.chatOff = true; cb('chat'); }));
+
     push(true);
   }
   var thumbUrls = {};
@@ -434,6 +446,17 @@ var Sync = (function () {
       if (b[0]) card.thumb = b[0];
       ref.collection('photos').doc(meta.id).set(card, { merge: true }).catch(fail);
     });
+  }
+  // Posts a chat message to everyone on the trip. With no signal it waits on the phone and goes out later.
+  function sendChat(text) {
+    try { need(); } catch (e) { return Promise.reject(e); }
+    text = String(text || '').trim().slice(0, 1000);
+    if (!text) return Promise.reject(new Error('Say or type a message first.'));
+    if (!trip || !trip.cloudId) return Promise.reject(new Error('Share the trip first; chat goes to the people on it.'));
+    if (trip.closed) return Promise.reject(new Error('This trip is closed.'));
+    if (S.device.state === 'other') return Promise.reject(new Error('This Google account is in use on another device.'));
+    db.collection('trips').doc(trip.cloudId).collection('chat').add({ uid: S.user.uid, by: S.user.name, text: text, t: Date.now() }).catch(fail);
+    return Promise.resolve();
   }
   function unsharePhoto(id) {
     if (!S.ready || !S.user || !trip || !trip.cloudId) return;
@@ -523,6 +546,6 @@ var Sync = (function () {
     return { code: 'ok', text: 'Shared · up to date' };
   }
 
-  return { useThisDevice: useThisDevice, allTrips: allTrips, tripPhotos: tripPhotos, deletePhoto: deletePhoto, deleteTrip: deleteTrip, apiKey: CONFIG.apiKey, sharePhoto: sharePhoto, unsharePhoto: unsharePhoto, photoFull: photoFull, driveToken: driveToken, invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
+  return { sendChat: sendChat, useThisDevice: useThisDevice, allTrips: allTrips, tripPhotos: tripPhotos, deletePhoto: deletePhoto, deleteTrip: deleteTrip, apiKey: CONFIG.apiKey, sharePhoto: sharePhoto, unsharePhoto: unsharePhoto, photoFull: photoFull, driveToken: driveToken, invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
     peek: peek, join: join, myTrips: myTrips, updateTrip: updateTrip, inviteUrl: inviteUrl, attach: attach, touch: touch, status: status };
 })();

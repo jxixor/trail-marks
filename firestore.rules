@@ -10,6 +10,7 @@ rules_version = '2';
 //  - Members read everything in their trip and write only their own marks, route and shared photos.
 //  - The organizer can rename, close, invite, and remove people.
 //  - The app owner can also see and delete every trip and anything in it (the Clean up tools).
+//  - Members chat in their trip: each message is posted under the sender's own account.
 //  - One Google account is used on one device at a time (devices/{uid} names the device that has it).
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -134,6 +135,14 @@ service cloud.firestore {
         allow update: if isMember(tripId) && isOpen(tripId)
           && resource.data.uid == request.auth.uid && request.resource.data.uid == request.auth.uid;
         allow delete: if (isMember(tripId) && isOpen(tripId) && resource.data.uid == request.auth.uid) || isOrganizer(tripId) || appOwner();
+      }
+      // Chat: members read everything and post short text messages under their own account while the trip is open.
+      match /chat/{msgId} {
+        allow read: if isMember(tripId) || appOwner();
+        allow create: if isMember(tripId) && isOpen(tripId) && request.resource.data.uid == request.auth.uid
+          && request.resource.data.keys().hasOnly(['uid', 'by', 'text', 't'])
+          && request.resource.data.text is string && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 1000;
+        allow delete: if (isMember(tripId) && resource.data.uid == request.auth.uid) || isOrganizer(tripId) || appOwner();
       }
     }
   }
