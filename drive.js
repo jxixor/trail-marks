@@ -40,6 +40,12 @@ var Drive = (function () {
     if (parent) meta.parents = [parent];
     return call(token, API + '?fields=id', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(meta) }).then(function (f) { return f.id; });
   }
+  // Makes a trip photo folder in the person's Drive that anyone with the link can view (so the Trip map can read it).
+  function createShared(token, name) {
+    return folder(token, name).then(function (id) {
+      return call(token, API + '/' + id + '/permissions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'reader', type: 'anyone' }) }).then(function () { return id; });
+    });
+  }
   function alive(token, id) {
     if (!id) return Promise.resolve(false);
     return call(token, API + '/' + id + '?fields=id,trashed').then(function (f) { return !f.trashed; }, function (e) { if (e.status === 404) return false; throw e; });
@@ -172,5 +178,5 @@ var Drive = (function () {
   }
   function fetchBlob(id, key) { return fetch(mediaUrl(id, key)).then(function (res) { return res.ok ? res.blob() : null; }, function () { return null; }); }
 
-  return { save: save, info: info, trash: trash, parseFolder: parseFolder, checkFolder: checkFolder, listFolder: listFolder, mediaUrl: mediaUrl, thumb: thumb, viewUrl: viewUrl, folderUrl: folderUrl, reader: reader, fetchBlob: fetchBlob };
+  return { save: save, info: info, trash: trash, createShared: createShared, parseFolder: parseFolder, checkFolder: checkFolder, listFolder: listFolder, mediaUrl: mediaUrl, thumb: thumb, viewUrl: viewUrl, folderUrl: folderUrl, reader: reader, fetchBlob: fetchBlob };
 })();

@@ -100,8 +100,13 @@ button { cursor: pointer; touch-action: manipulation; }
 .tripbar[aria-expanded="true"], .gear[aria-expanded="true"] { border-color: var(--ink); }
 .gear { flex: 0 0 54px; border-radius: 12px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); display: flex; align-items: center; justify-content: center; }
 .more { display: flex; flex-direction: column; gap: 16px; }
-.pick { display: flex; flex-direction: column; gap: 8px; }
-.pick .btn { justify-content: flex-start; text-align: left; }
+.panel.menu { padding: 8px; }
+.pick { display: flex; flex-direction: column; gap: 6px; }
+.pick > .btn { justify-content: flex-start; text-align: left; border-color: var(--line); flex: 0 0 auto; }
+.pick > .btn.add { border-color: var(--ink); }
+.pick > .btn.here { background: var(--bg); border-color: var(--ink); }
+.pick > .btn.quiet { border-color: transparent; color: var(--muted); font-weight: 500; }
+.pick > .field, .pick > .row { padding: 0 2px; }
 .tripbar-name { font-weight: 700; font-size: 1.2rem; overflow-wrap: anywhere; }
 .tripbar-name::after { content: " ▾"; color: var(--muted); font-weight: 400; }
 #mark:disabled { opacity: .45; }
@@ -141,6 +146,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
 .btn { min-height: 46px; padding: 0 16px; border-radius: 8px; border: 1.5px solid var(--ink); background: transparent; font-weight: 600; flex: 1 1 auto; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; color: var(--ink); }
 .btn.solid { background: var(--ink); color: var(--bg); }
 .btn.danger { border-color: var(--bad); color: var(--bad); }
+.btn:disabled { opacity: .45; }
 .msg { font-size: .9rem; color: var(--muted); min-height: 1.3em; }
 
 /* Log */
@@ -174,7 +180,8 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     </button>
   </header>
   <section class="panel" id="joinPanel" hidden></section>
-  <section class="panel" id="pickPanel" hidden></section>
+  <section class="panel menu" id="pickPanel" hidden></section>
+  <section class="panel" id="setupPanel" hidden></section>
 
   <div class="mark-wrap">
     <button id="mark" type="button" aria-label="Mark this moment">MARK<small id="markSub">time + location</small></button>
@@ -715,42 +722,129 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     if (S.appOwner) renderClean(p);
     if (focusId && $(focusId)) $(focusId).focus();
   }
-  // The trip picker under the trip name: choose a trip, start a new one, or join one from an invite link.
-  var pickMsg = '';
+  // The drop-down under the trip name: Add trip on top, then the trips, then joining one from an invite link.
+  var pickMsg = '', pickMode = '';
   function renderPick() {
     var p = $('pickPanel');
     if (p.hidden) return;
     var keep = {};
     ['newTripName', 'joinCode'].forEach(function (id) { if ($(id)) keep[id] = $(id).value; });
     p.textContent = '';
-    function field(id, label, placeholder) {
-      var input = h('input', { id: id, type: 'text', maxlength: id === 'joinCode' ? '200' : '80', placeholder: placeholder, autocomplete: 'off' });
+    function field(id, label, placeholder, max) {
+      var input = h('input', { id: id, type: 'text', maxlength: max, placeholder: placeholder, autocomplete: 'off' });
       input.value = keep[id] || '';
       return h('label', { class: 'field', for: id }, [h('span', { text: label }), input]);
     }
-    p.appendChild(h('h2', { text: 'Trips' }));
-    p.appendChild(h('div', { class: 'pick' }, TM.trips.all().map(function (t) {
-      var here = t.id === trip.id, b = btn((here ? '✓ ' : '') + t.name + (t.closed ? ' (closed)' : ''), here ? 'solid' : '', function () { if (here) togglePick(false); else openTrip(t.id); });
+    function mode(m) { return function () { pickMode = pickMode === m ? '' : m; pickMsg = ''; renderPick(); var f = $(m === 'add' ? 'newTripName' : 'joinCode'); if (f) f.focus(); }; }
+    var list = h('div', { class: 'pick' });
+    list.appendChild(btn('+ Add trip', 'add', mode('add')));
+    if (pickMode === 'add') {
+      var create = function () {
+        var name = $('newTripName').value.trim();
+        if (!name) { pickMsg = 'Give the trip a name first.'; renderPick(); return; }
+        var t = TM.trips.add({ name: name });
+        TM.save('tm.setup', t.id);                 // the new trip opens with its set-up section
+        openTrip(t.id);
+      };
+      var nf = field('newTripName', 'Name of the new trip', 'For example Moab 2026', '80');
+      nf.addEventListener('keydown', function (e) { if (e.key === 'Enter') create(); });
+      list.appendChild(nf);
+      list.appendChild(h('div', { class: 'row' }, [btn('Create trip', 'solid', create)]));
+    }
+    TM.trips.all().forEach(function (t) {
+      var here = t.id === trip.id, b = btn((here ? '✓ ' : '') + t.name + (t.closed ? ' (closed)' : ''), here ? 'here' : '', function () { if (here) togglePick(false); else openTrip(t.id); });
       if (here) b.setAttribute('aria-current', 'true');
-      return b;
-    })));
-    p.appendChild(field('newTripName', 'Start a new trip', 'Trip name, for example Moab 2026'));
-    p.appendChild(h('div', { class: 'row' }, [btn('Create trip', '', function () {
-      var name = $('newTripName').value.trim();
-      if (!name) { pickMsg = 'Give the trip a name first.'; renderPick(); return; }
-      openTrip(TM.trips.add({ name: name }).id);
-    })]));
-    p.appendChild(field('joinCode', 'Join a trip', 'Paste the invite link'));
-    p.appendChild(h('div', { class: 'row' }, [btn('Join trip', '', function () {
-      var id = Sync.parseInvite($('joinCode').value);
-      if (!id) { pickMsg = 'That does not look like an invite link.'; renderPick(); return; }
-      pickMsg = 'Joining…'; renderPick();
-      Sync.join(id).then(function (t) { openTrip(t.id); }, function (e) { pickMsg = e.message + (Sync.state.user ? '' : ' Sign-in is under the settings icon.'); renderPick(); });
-    })]));
+      list.appendChild(b);
+    });
+    list.appendChild(btn('Join a trip with an invite link', 'quiet', mode('join')));
+    if (pickMode === 'join') {
+      list.appendChild(field('joinCode', 'Invite link', 'Paste the invite link', '200'));
+      list.appendChild(h('div', { class: 'row' }, [btn('Join trip', 'solid', function () {
+        var id = Sync.parseInvite($('joinCode').value);
+        if (!id) { pickMsg = 'That does not look like an invite link.'; renderPick(); return; }
+        pickMsg = 'Joining…'; renderPick();
+        Sync.join(id).then(function (t) { openTrip(t.id); }, function (e) { pickMsg = e.message + (Sync.state.user ? '' : ' Sign-in is under the settings icon.'); renderPick(); });
+      })]));
+    }
+    p.appendChild(list);
     if (pickMsg) p.appendChild(h('div', { class: 'msg notice', role: 'status', text: pickMsg }));
   }
   function togglePick(show) {
-    $('pickPanel').hidden = !show; $('tripBtn').setAttribute('aria-expanded', String(show)); pickMsg = ''; renderPick();
+    $('pickPanel').hidden = !show; $('tripBtn').setAttribute('aria-expanded', String(show)); pickMsg = ''; pickMode = ''; renderPick();
+  }
+  // Set-up for a trip that was just added: share it, and give it a photo folder in Google Drive. Both are optional.
+  var setupMsg = '', setupBusy = false;
+  function endSetup() { try { localStorage.removeItem('tm.setup'); } catch (e) {} setupMsg = ''; renderSetup(); }
+  function setupSay(text) { setupMsg = text || ''; renderSetup(); }
+  function setupFolder(id) {
+    var done = function () { setupBusy = false; TM.trips.update(trip.id, { driveFolder: id }); trip = TM.trips.cur(); renderTrip(); setupSay('Folder linked. In Google Drive, share it with your group as Editor so they can add their photos and videos.'); };
+    if (trip.cloudId) Sync.updateTrip({ driveFolder: id }).then(done, function (e) { setupBusy = false; setupSay(e.message); }); else done();
+  }
+  function renderSetup() {
+    var p = $('setupPanel');
+    if (TM.load('tm.setup', null) !== trip.id) { p.hidden = true; return; }
+    var S = Sync.state, shared = !!trip.cloudId, keep = {}, focusId = document.activeElement && document.activeElement.id;
+    ['setupEmail', 'setupLink'].forEach(function (id) { if ($(id)) keep[id] = $(id).value; });
+    p.hidden = false; p.textContent = '';
+    p.appendChild(h('h2', { text: 'Set up “' + trip.name + '”' }));
+    p.appendChild(para('Both steps are optional. You can also do them later under the settings icon.'));
+    if (!S.ready) p.appendChild(para('Sharing and Google Drive need a connection. Open the app once with signal.'));
+    else if (!S.user) {
+      p.appendChild(para('Sign in with Google to share this trip and to make its photo folder.'));
+      p.appendChild(h('div', { class: 'row' }, [btn('Sign in with Google', 'solid', function () { setupSay('Opening Google sign-in…'); Sync.signIn().then(function () { setupSay(''); }, function (e) { setupSay(e.message); }); })]));
+    }
+
+    p.appendChild(h('h2', { text: '1. Share it' }));
+    if (!shared) {
+      p.appendChild(para('Sharing lets other people join. Everyone\'s marks, notes and routes then show up together.'));
+      var share = btn('Share this trip', 'solid', function () {
+        setupSay('Sharing…');
+        Sync.shareTrip(trip).then(function () { trip = TM.trips.cur(); Sync.attach(trip, ownData); renderTrip(); setupSay('Shared. Add the people coming along, then send them the invite link.'); }, function (e) { setupSay(e.message); });
+      });
+      share.disabled = !S.user;
+      p.appendChild(h('div', { class: 'row' }, [share]));
+    } else {
+      var url = Sync.inviteUrl(trip), addr = h('input', { id: 'setupEmail', type: 'email', inputmode: 'email', autocomplete: 'off', autocapitalize: 'none', placeholder: 'name@gmail.com' });
+      addr.value = keep.setupEmail || '';
+      p.appendChild(h('label', { class: 'field', for: 'setupEmail' }, [h('span', { text: 'Add a person by their Google email' }), addr]));
+      p.appendChild(h('div', { class: 'row' }, [btn('Add person', '', function () {
+        var v = $('setupEmail').value;
+        Sync.invite(v).then(function () { delete keep.setupEmail; if ($('setupEmail')) $('setupEmail').value = ''; setupSay(v.trim().toLowerCase() + ' can now join. Send them the invite link.'); }, function (e) { setupSay(e.message); });
+      })]));
+      if ((S.invited || []).length) p.appendChild(para('Invited: ' + S.invited.join(', ')));
+      p.appendChild(h('div', { class: 'row' }, [
+        btn('Copy invite link', 'solid', function () { copyText(url).then(function (ok) { setupSay(ok ? 'Invite link copied.' : 'Copy failed. The link is also under the settings icon.'); }); }),
+        navigator.share ? btn('Send invite', '', function () { navigator.share({ title: trip.name, text: 'Join my trip "' + trip.name + '" in Trail Marks', url: url }).catch(function () {}); }) : null
+      ]));
+    }
+
+    p.appendChild(h('h2', { text: '2. Photo folder in Google Drive' }));
+    if (trip.driveFolder) {
+      p.appendChild(para('This trip has a photo folder. Photos and videos put in it appear on the Trip map.'));
+      p.appendChild(h('div', { class: 'row' }, [h('a', { class: 'btn', href: Drive.folderUrl(trip.driveFolder), target: '_blank', rel: 'noopener', text: 'Open the photo folder' })]));
+    } else {
+      p.appendChild(para('Everyone puts their original photos and videos in one Google Drive folder, and they appear on the Trip map. Make a new folder, or use one you already have.'));
+      var make = btn('Create a folder in my Google Drive', 'solid', function () {
+        if (setupBusy) return;
+        setupBusy = true; setupSay('Creating the folder in your Google Drive…');
+        Sync.driveToken().then(function (token) { return Drive.createShared(token, 'Trail Marks - ' + trip.name); }).then(setupFolder, function (e) { setupBusy = false; setupSay(e.message); });
+      });
+      make.disabled = !S.user || setupBusy;
+      p.appendChild(h('div', { class: 'row' }, [make]));
+      var dl = h('input', { id: 'setupLink', type: 'url', autocomplete: 'off', autocapitalize: 'none', placeholder: 'https://drive.google.com/drive/folders/…' });
+      dl.value = keep.setupLink || '';
+      p.appendChild(h('label', { class: 'field', for: 'setupLink' }, [h('span', { text: 'Or paste the link of a folder you already have' }), dl]));
+      p.appendChild(h('div', { class: 'row' }, [btn('Link this folder', '', function () {
+        var id = Drive.parseFolder($('setupLink').value);
+        if (!id) { setupSay('That does not look like a Google Drive folder link.'); return; }
+        if (setupBusy) return;
+        setupBusy = true; setupSay('Checking the folder…');
+        Drive.checkFolder(id, Sync.apiKey).then(function () { delete keep.setupLink; setupFolder(id); }, function (e) { setupBusy = false; setupSay(e.message); });
+      })]));
+    }
+    if (setupMsg) p.appendChild(h('div', { class: 'msg notice', role: 'status', text: setupMsg }));
+    p.appendChild(h('div', { class: 'row' }, [btn('Done', '', endSetup)]));
+    if (focusId && $(focusId)) $(focusId).focus();
   }
   // Shown when the app is opened from an invite link.
   function renderJoin() {
@@ -845,7 +939,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     }
     if (kind === 'restoreTrack') { track = data; save(KT, track); showRoute(); }
     if (kind === 'auth') { joinMsg = ''; tripMsg = ''; driveMsg = ''; folderMsg = ''; clean = { list: null, msg: '', busy: false, openId: null, shots: null }; }
-    renderTrip(); renderJoin();
+    renderTrip(); renderJoin(); renderSetup();
     if (kind === 'trips') renderPick();
     if (kind !== 'status') render();
   }
@@ -1052,7 +1146,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   window.addEventListener('offline', renderTrip);
   Sync.init(onSync); Sync.attach(trip, ownData);
   window.__tm = { Sync: Sync };
-  render(); renderTrip(); renderJoin(); showRoute(); showVoiceRow(); startGps();
+  render(); renderTrip(); renderJoin(); renderSetup(); showRoute(); showVoiceRow(); startGps();
   setInterval(function () { expirePending(); showGps(); }, 5000);
 
   // Keep the screen awake while the app is open, where the phone allows it.
