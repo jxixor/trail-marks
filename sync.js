@@ -21,7 +21,7 @@ var Sync = (function () {
 
   var S = { ready: false, user: null, error: '', pending: 0, fromCache: true,
     others: { marks: [], routes: [] }, members: [], invited: [], photos: [], appOwner: false,
-    device: { state: 'unknown', label: '', at: 0 }, chat: [], chatOff: false };   // state: 'unknown' | 'ok' | 'other' (the account is in use on another device)
+    device: { state: 'unknown', label: '', at: 0 }, chat: [], chatOff: false };   // state: 'unknown' | 'ok' (this device records the route) | 'other' (another device of the account does)
   var db = null, auth = null, cb = function () {}, trip = null, getOwn = null;
   var unsub = [], pushTimer = 0, lastRoutePush = 0, cloudMine = {}, markPending = 0, routePending = 0;
 
@@ -102,9 +102,10 @@ var Sync = (function () {
   }
   function signOut() { return S.ready ? auth.signOut() : Promise.resolve(); }
 
-  /* ---------- One device per Google account ---------- */
-  // Two devices on one account would overwrite each other's route and miss each other's edits, so only one
-  // device at a time syncs for an account. devices/{uid} names it; another device can take the account over.
+  /* ---------- Several devices on one Google account ---------- */
+  // Any number of devices can be signed in to one account: marks, edits and deletes travel between them.
+  // Only one of them records the route, because two would overwrite each other's route pieces.
+  // devices/{uid} names that device; any other device can take the route over.
   var deviceUnsub = null;
   function deviceId() {
     var id = TM.load('tm.device', '');
@@ -126,20 +127,22 @@ var Sync = (function () {
       if (auth.currentUser !== u) return;
       var d = snap.exists ? snap.data() : null, was = S.device.state;
       if (!d) {
-        // Nobody has the account yet. Only claim it on a real answer from the server, never from the offline copy.
+        // No device records the route yet. Only claim it on a real answer from the server, never from the offline copy.
         if (!snap.metadata.fromCache) ref.set({ id: mine, label: deviceLabel(), at: Date.now() }).catch(function () {});
         return;
       }
-      S.device = { state: d.id === mine ? 'ok' : 'other', label: d.label || 'another device', at: d.at || 0 };
-      if (S.device.state === 'other') stop();
-      else if (was === 'other') restart();
-      if (was !== S.device.state) cb('device');
-    }, function () {});       // rules not published yet, or no connection: carry on as before
+      var now = d.id === mine ? 'ok' : 'other';
+      if (was === 'ok' && now === 'other') push(true);        // handing the route over: send the last points first
+      S.device = { state: now, label: d.label || 'another device', at: d.at || 0 };
+      if (was !== now) { restart(); cb('device'); }
+    }, function () {});       // no connection: carry on as before
   }
-  // Moves the account to this device. The device that had it stops syncing and shows a notice.
+  // True when another device of this account records the route of the open shared trip.
+  function routeElsewhere() { return !!(S.user && trip && trip.cloudId && S.device.state === 'other'); }
+  // Makes this device the one that records the route. The device that had it keeps syncing and shows the route.
   function useThisDevice() {
     try { need(); } catch (e) { return Promise.reject(e); }
-    return withTimeout(db.collection('devices').doc(S.user.uid).set({ id: deviceId(), label: deviceLabel(), at: Date.now() }), 15000, 'No connection. Moving the account to this device needs signal.')
+    return withTimeout(db.collection('devices').doc(S.user.uid).set({ id: deviceId(), label: deviceLabel(), at: Date.now() }), 15000, 'No connection. Moving the route to this device needs signal.')
       .catch(function (e) { throw new Error(explain(e)); });
   }
   // Test hook for the local Firebase emulator only.
@@ -343,7 +346,7 @@ var Sync = (function () {
     stop();
     cloudMine = {}; markPending = routePending = 0; S.pending = 0; S.members = []; S.invited = []; S.photos = []; S.chat = []; S.chatOff = false;
     S.others = trip ? TM.load('tm.others:' + trip.id, { marks: [], routes: [] }) : { marks: [], routes: [] };
-    if (!S.ready || !S.user || !trip || !trip.cloudId || S.device.state === 'other') return;
+    if (!S.ready || !S.user || !trip || !trip.cloudId) return;
     var ref = db.collection('trips').doc(trip.cloudId), me = S.user.uid;
 
     unsub.push(ref.onSnapshot(function (snap) {
@@ -361,12 +364,12 @@ var Sync = (function () {
       snap.forEach(function (doc) {
         var d = doc.data();
         if (doc.metadata.hasPendingWrites) pend++;
-        if (d.uid === me) mine[doc.id] = d; else others.push(d);
+        if (d.uid === me) mine[doc.id] = d; else if (!d.gone) others.push(d);
       });
       others.sort(function (a, b) { return a.t - b.t; });
       markPending = pend; S.pending = markPending + routePending; S.fromCache = snap.metadata.fromCache;
       S.others.marks = others; cloudMine = mine;
-      restoreMine();
+      syncMine();
       TM.save('tm.others:' + trip.id, S.others);
       cb('others');
     }, lost));
@@ -386,9 +389,15 @@ var Sync = (function () {
         by[uid].sort(function (a, b) { return a.i - b.i; }).forEach(function (c) {
           for (var i = 0; i + 3 < c.pts.length; i += 4) pts.push([c.pts[i], c.pts[i + 1], c.pts[i + 2], c.pts[i + 3]]);
         });
-        if (uid === me) {                       // your own route coming back: only used to restore an empty phone
-          var own = getOwn();
-          if (!own.track.length && pts.length && !TM.load('tm.rsent:' + trip.id, null)) {
+        if (uid === me) {                       // your own route coming back
+          var tr = getOwn().track, n = tr.length, rs = TM.load('tm.rsent:' + trip.id, null), take;
+          var same = pts.length === n && (!n || pts[n - 1][0] === tr[n - 1][0]);
+          // Another device records the route: this one shows that route, unless it still holds points it never sent.
+          if (S.device.state === 'other') take = !same && (pts.length > n || !rs || rs.n === n);
+          // This device records it: take the cloud copy only when it has more (the last points of the device before it).
+          else if (S.device.state === 'ok') take = pts.length > n;
+          else take = !n && pts.length && !rs;   // not known yet: only restore an empty phone
+          if (take) {
             TM.save('tm.rsent:' + trip.id, { n: pts.length, chunks: by[uid].length });
             cb('restoreTrack', pts);
           }
@@ -454,7 +463,6 @@ var Sync = (function () {
     if (!text) return Promise.reject(new Error('Say or type a message first.'));
     if (!trip || !trip.cloudId) return Promise.reject(new Error('Share the trip first; chat goes to the people on it.'));
     if (trip.closed) return Promise.reject(new Error('This trip is closed.'));
-    if (S.device.state === 'other') return Promise.reject(new Error('This Google account is in use on another device.'));
     db.collection('trips').doc(trip.cloudId).collection('chat').add({ uid: S.user.uid, by: S.user.name, text: text, t: Date.now() }).catch(fail);
     return Promise.resolve();
   }
@@ -471,22 +479,47 @@ var Sync = (function () {
       return snap.exists ? new Blob([snap.data().data.toUint8Array()], { type: 'image/jpeg' }) : null;
     }, function () { return null; });
   }
-  // Marks of yours that exist in the shared trip but not on this phone (and were never sent from it) are copied back.
-  function restoreMine() {
-    var own = getOwn(), have = {}, sent = TM.load('tm.sent:' + trip.id, {}), back = [];
-    own.marks.forEach(function (m) { have[m.id] = 1; });
+  // Your own marks travel between your devices. tm.sent remembers, for each mark, what this device last sent or
+  // received; comparing it with the device's copy and the shared copy shows which side changed.
+  var GONE = 'x', FIELDS = ['n', 't', 'tag', 'note', 'gps', 'lat', 'lon', 'acc', 'alt', 'ra'];
+  // The parts of a mark that travel, as one number. Works on a mark from the phone and on a shared copy.
+  function core(m) {
+    var d = [m.n, m.t, m.gps || 'none', m.tag || '', m.note || '', !!(m.audio || m.ra)];
+    if (m.gps === 'ok') d.push(+(+m.lat).toFixed(6), +(+m.lon).toFixed(6), m.acc == null ? null : Math.round(m.acc), m.alt == null ? null : Math.round(m.alt));
+    return hash(JSON.stringify(d));
+  }
+  function fromDoc(id, d) {
+    var m = { id: id, n: d.n, t: d.t, tag: d.tag || '', note: d.note || '', gps: d.gps || 'none', by: d.by || '', ra: !!d.audio };
+    if (d.gps === 'ok') { m.lat = d.lat; m.lon = d.lon; m.acc = d.acc == null ? null : d.acc; m.alt = d.alt == null ? null : d.alt; }
+    return m;
+  }
+  // Copies a change made on another device onto the mark held here. Voice audio and other phone-only details stay.
+  function patchMark(m, p) { FIELDS.forEach(function (k) { if (p[k] === undefined) delete m[k]; else m[k] = p[k]; }); return m; }
+  function syncMine() {
+    var own = getOwn(), local = {}, key = 'tm.sent:' + trip.id, sent = TM.load(key, {}), add = [], upd = [], drop = [], changed = false;
+    own.marks.forEach(function (m) { local[m.id] = m; });
     Object.keys(cloudMine).forEach(function (id) {
-      if (have[id] || sent[id] != null) return;
-      var d = cloudMine[id], m = { id: id, n: d.n, t: d.t, tag: d.tag || '', note: d.note || '', gps: d.gps || 'none' };
-      if (d.gps === 'ok') { m.lat = d.lat; m.lon = d.lon; m.acc = d.acc; m.alt = d.alt == null ? null : d.alt; }
-      back.push(m); sent[id] = hash(JSON.stringify(markDoc(m)));
+      var d = cloudMine[id], m = local[id], was = sent[id];
+      if (d.gone) {                                           // deleted on another device
+        if (m) drop.push(id);
+        if (was !== GONE) { sent[id] = GONE; changed = true; }
+        return;
+      }
+      if (d.gps === 'wait') return;                           // still waiting for its location on the device that made it
+      var now = core(fromDoc(id, d));
+      if (!m) { if (was == null) { add.push(fromDoc(id, d)); sent[id] = now; changed = true; } return; }
+      if (was === now || was == null || was === GONE) return; // nothing new, or this device's copy is on its way up
+      if (core(m) === was) { upd.push(fromDoc(id, d)); sent[id] = now; changed = true; }   // changed elsewhere, untouched here
     });
-    if (back.length) { TM.save('tm.sent:' + trip.id, sent); cb('restoreMarks', back); }
+    if (changed) TM.save(key, sent);
+    if (add.length) cb('restoreMarks', add);
+    if (upd.length) cb('updateMarks', upd);
+    if (drop.length) cb('dropMarks', drop);
   }
 
   function hash(s) { var h = 5381; for (var i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return h; }
   function markDoc(m) {
-    var d = { id: m.id, uid: S.user.uid, by: S.user.name, n: m.n, t: m.t, gps: m.gps || 'none', tag: m.tag || '', note: m.note || '', audio: !!m.audio };
+    var d = { id: m.id, uid: S.user.uid, by: S.user.name, n: m.n, t: m.t, gps: m.gps || 'none', tag: m.tag || '', note: m.note || '', audio: !!(m.audio || m.ra) };
     if (m.gps === 'ok') {
       d.lat = +m.lat.toFixed(6); d.lon = +m.lon.toFixed(6);
       d.acc = m.acc == null ? null : Math.round(m.acc); d.alt = m.alt == null ? null : Math.round(m.alt);
@@ -495,27 +528,30 @@ var Sync = (function () {
   }
   function push(force) {
     clearTimeout(pushTimer); pushTimer = 0;
-    if (!S.ready || !S.user || !trip || !trip.cloudId || trip.closed || !getOwn || S.device.state === 'other') return;
+    if (!S.ready || !S.user || !trip || !trip.cloudId || trip.closed || !getOwn) return;
     var own = getOwn(), ref = db.collection('trips').doc(trip.cloudId), me = S.user;
     var sentKey = 'tm.sent:' + trip.id, sent = TM.load(sentKey, {}), ids = {}, changed = false;
     function retry(id) { return function (e) { var s = TM.load(sentKey, {}); delete s[id]; TM.save(sentKey, s); fail(e); }; }
 
     own.marks.forEach(function (m) {
       ids[m.id] = 1;
-      var d = markDoc(m), hsh = hash(JSON.stringify(d));
-      if (sent[m.id] === hsh) return;
-      ref.collection('marks').doc(m.id).set(d).catch(retry(m.id));
+      var hsh = core(m);
+      if (sent[m.id] === hsh || sent[m.id] === GONE) return;
+      ref.collection('marks').doc(m.id).set(markDoc(m)).catch(retry(m.id));
       sent[m.id] = hsh; changed = true;
     });
-    Object.keys(sent).forEach(function (id) {           // deleted on this phone → delete from the shared trip
-      if (ids[id]) return;
-      ref.collection('marks').doc(id).delete().catch(fail);
-      delete sent[id]; changed = true;
+    // Deleted on this device: the shared copy becomes a small "deleted" note, so your other devices delete it too.
+    Object.keys(sent).forEach(function (id) {
+      if (ids[id] || sent[id] === GONE) return;
+      var doc = ref.collection('marks').doc(id);
+      doc.set({ id: id, uid: me.uid, by: me.name, n: 0, t: Date.now(), gps: 'none', tag: '', note: '', audio: false, gone: true })
+        .catch(function () { doc.delete().catch(fail); });
+      sent[id] = GONE; changed = true;
     });
     if (changed) TM.save(sentKey, sent);
 
     var rKey = 'tm.rsent:' + trip.id, rs = TM.load(rKey, { n: 0, chunks: 0 }), tr = own.track, now = Date.now();
-    if (tr.length !== rs.n && (force || tr.length < rs.n || tr.length - rs.n >= 25 || now - lastRoutePush > ROUTE_EVERY_MS)) {
+    if (S.device.state !== 'other' && tr.length !== rs.n && (force || tr.length < rs.n || tr.length - rs.n >= 25 || now - lastRoutePush > ROUTE_EVERY_MS)) {
       var from = Math.floor(Math.min(rs.n, tr.length) / CHUNK), total = Math.ceil(tr.length / CHUNK);
       for (var i = from; i < total; i++) {
         var flat = [];
@@ -538,7 +574,6 @@ var Sync = (function () {
     if (!trip || !trip.cloudId) return { code: 'local', text: 'Only on this phone' };
     if (!S.ready) return { code: 'off', text: 'Shared · sync unavailable until the app is opened with signal' };
     if (!S.user) return { code: 'out', text: 'Shared · sign in to sync' };
-    if (S.device.state === 'other') return { code: 'error', text: 'This Google account is in use on another device (' + S.device.label + '). Open the marker page to move it here.' };
     if (S.error) return { code: 'error', text: S.error };
     if (trip.closed) return { code: 'closed', text: 'Closed · nothing more can be added' };
     if (S.pending) return { code: 'pending', text: S.pending + (S.pending === 1 ? ' change' : ' changes') + ' waiting for signal' };
@@ -546,6 +581,6 @@ var Sync = (function () {
     return { code: 'ok', text: 'Shared · up to date' };
   }
 
-  return { sendChat: sendChat, useThisDevice: useThisDevice, allTrips: allTrips, tripPhotos: tripPhotos, deletePhoto: deletePhoto, deleteTrip: deleteTrip, apiKey: CONFIG.apiKey, sharePhoto: sharePhoto, unsharePhoto: unsharePhoto, photoFull: photoFull, driveToken: driveToken, invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
+  return { patchMark: patchMark, routeElsewhere: routeElsewhere, sendChat: sendChat, useThisDevice: useThisDevice, allTrips: allTrips, tripPhotos: tripPhotos, deletePhoto: deletePhoto, deleteTrip: deleteTrip, apiKey: CONFIG.apiKey, sharePhoto: sharePhoto, unsharePhoto: unsharePhoto, photoFull: photoFull, driveToken: driveToken, invite: invite, uninvite: uninvite, removeMember: removeMember, state: S, init: init, signIn: signIn, signOut: signOut, testSignIn: testSignIn, shareTrip: shareTrip, parseInvite: parseInvite,
     peek: peek, join: join, myTrips: myTrips, updateTrip: updateTrip, inviteUrl: inviteUrl, attach: attach, touch: touch, status: status };
 })();

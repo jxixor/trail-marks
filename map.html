@@ -862,6 +862,8 @@ body.drag #map { outline: 4px dashed var(--blaze); outline-offset: -8px; }
   Sync.init(function (kind, data) {
     var KM = 'tm.marks:' + trip.id, KT = 'tm.track:' + trip.id;
     if (kind === 'restoreMarks') TM.save(KM, TM.load(KM, []).concat(data).sort(function (a, b) { return a.t - b.t; }));
+    if (kind === 'updateMarks') { var byId = {}; data.forEach(function (p) { byId[p.id] = p; }); TM.save(KM, TM.load(KM, []).map(function (m) { return byId[m.id] ? Sync.patchMark(m, byId[m.id]) : m; }).sort(function (a, b) { return a.t - b.t; })); }
+    if (kind === 'dropMarks') TM.save(KM, TM.load(KM, []).filter(function (m) { return data.indexOf(m.id) < 0; }));
     if (kind === 'restoreTrack') TM.save(KT, data);
     if (source !== 'phone' || redraw) return;
     if (kind === 'status' || kind === 'auth') { render(); return; }

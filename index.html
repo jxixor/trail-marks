@@ -108,6 +108,7 @@ button { cursor: pointer; touch-action: manipulation; }
 .bubble small { display: block; font-size: .76rem; opacity: .75; font-variant-numeric: tabular-nums; }
 #chatNote { padding: 0 12px; }
 #chatNote:empty { display: none; }
+#chatDo { margin: 0 12px; }
 .chat-foot { display: flex; align-items: center; gap: 8px; padding: 10px 12px; }
 .chat-foot input { flex: 1; min-width: 0; min-height: 48px; padding: 8px 12px; border-radius: 24px; border: 1.5px solid var(--line); background: var(--bg); font-size: 1rem; color: var(--ink); }
 .chat-foot .btn { flex: 0 0 auto; }
@@ -178,7 +179,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
 .empty b { color: var(--ink); display: block; margin-bottom: 4px; }
 
 /* Slate: full-screen clock to film with the camera */
-#gate, #lock { position: fixed; inset: 0; z-index: 30; background: var(--bg); overflow: auto; display: flex; align-items: center; justify-content: center; padding: 24px; }
+#gate { position: fixed; inset: 0; z-index: 30; background: var(--bg); overflow: auto; display: flex; align-items: center; justify-content: center; padding: 24px; }
 .gate-box { width: 100%; max-width: 420px; display: flex; flex-direction: column; gap: 14px; }
 .gate-box h1 { margin: 0; font-size: 1.6rem; }
 .gate-box p { margin: 0; color: var(--muted); }
@@ -214,9 +215,10 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   </section>
 
   <!-- Trip chat, right under the button: one tap on the mic to speak a message, or tap the box to type one. -->
-  <section class="chatbox" id="chat" hidden aria-label="Trip chat">
+  <section class="chatbox" id="chat" aria-label="Trip chat">
     <div class="chat-list" id="chatList" aria-live="polite"></div>
     <div class="msg" id="chatNote" role="status"></div>
+    <button class="btn solid" type="button" id="chatDo" hidden></button>
     <div class="chat-foot">
       <button class="mic" type="button" id="chatMic" aria-label="Speak a message" data-on="false">
         <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
@@ -298,18 +300,6 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     </label>
     <button class="btn" type="button" id="gateGo">Continue with this name</button>
     <div class="msg notice" id="gateMsg" role="status" hidden></div>
-  </div>
-</section>
-
-<!-- One device per Google account: shown when this account is already in use on another device. -->
-<section id="lock" hidden aria-labelledby="lockTitle">
-  <div class="gate-box">
-    <h1 id="lockTitle">This account is in use on another device</h1>
-    <p id="lockText"></p>
-    <p>A Google account works on one device at a time, so your marks and route stay in one piece.</p>
-    <button class="btn solid" type="button" id="lockTake">Use this device instead</button>
-    <button class="btn" type="button" id="lockOut">Sign out here</button>
-    <div class="msg notice" id="lockMsg" role="status" hidden></div>
   </div>
 </section>
 
@@ -397,7 +387,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   /* ---------- Route recording ---------- */
   // Keeps a point when we have moved at least 10 m, skipping poor fixes. Saved every 10 points and when the app is hidden.
   function recordPoint(fix) {
-    if (!cfg.rec || fix.acc > 50) return;
+    if (!cfg.rec || Sync.routeElsewhere() || fix.acc > 50) return;
     var last = track[track.length - 1];
     if (last && (fix.ts - last[0] < 2000 || TM.dist(last[1], last[2], fix.lat, fix.lon) < 10)) return;
     track.push([fix.ts, +fix.lat.toFixed(5), +fix.lon.toFixed(5), fix.alt == null ? null : Math.round(fix.alt)]);
@@ -405,7 +395,15 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     showRoute();
   }
   function saveTrack() { if (!unsaved) return; unsaved = 0; trackFull = !save(KT, track); Sync.touch(); showRoute(); }
+  var routeMsg = '';
   function showRoute() {
+    if (Sync.routeElsewhere()) {           // another device of this Google account records the route
+      $('route').dataset.on = 'false';
+      $('routeBtn').textContent = 'Record it here';
+      $('routeState').textContent = 'Route is recorded on your ' + Sync.state.device.label;
+      $('routeSub').textContent = routeMsg || 'One device per Google account records the route' + (track.length ? ' (' + TM.fmtLength(TM.trackLength(track)) + ' so far)' : '') + '. Marks made here still save their own location.';
+      return;
+    }
     var on = !!cfg.rec, len = track.length ? TM.fmtLength(TM.trackLength(track)) + ' · ' + track.length + ' points' : '';
     $('route').dataset.on = String(on);
     $('routeBtn').textContent = on ? 'Stop route' : (track.length ? 'Resume route' : 'Start route');
@@ -468,17 +466,18 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   }
   $('gateGo').addEventListener('click', gateGo);
   /* ---------- Trip chat ---------- */
-  // Shown under the Mark button whenever the trip is shared. Messages scroll inside the box.
+  // Always shown under the Mark button. Until the trip is shared and you are signed in, it says what to do, with one button.
+  var chatBusy = false;
   var chatSR = null, chatNote = '', chatHeardN = -1;
   function renderChat() {
     var S = Sync.state, msgs = S.chat || [], box = $('chat');
-    box.hidden = !trip.cloudId;
-    if (box.hidden) return;
     var theirs = msgs.filter(function (m) { return !m.mine; }).length;
     if (chatHeardN >= 0 && theirs > chatHeardN && navigator.vibrate) { try { navigator.vibrate([40, 60, 40]); } catch (e) {} }
     chatHeardN = theirs;
+    var todo = !S.ready ? '' : !S.user ? 'in' : !trip.cloudId ? 'share' : '';
     var why = !S.ready ? 'Chat needs a connection the first time you open the app.'
-      : !S.user ? 'Sign in with Google (under the settings icon) to chat with the trip.'
+      : !S.user ? 'Chat goes to everyone on the trip. Sign in with Google to use it.'
+      : !trip.cloudId ? 'Chat goes to everyone on the trip. Share this trip to start it.'
       : S.chatOff ? 'Chat is not available right now.'
       : trip.closed ? 'This trip is closed, so the chat can only be read.' : '';
     var can = !why, list = $('chatList'), atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
@@ -493,7 +492,18 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     $('chatText').disabled = !can; $('chatSend').disabled = !can;
     $('chatMic').hidden = !SR; $('chatMic').disabled = !can; $('chatMic').dataset.on = String(!!chatSR);
     $('chatNote').textContent = chatNote || why;
+    var go = $('chatDo');
+    go.hidden = !todo; go.disabled = chatBusy; go.dataset.todo = todo;
+    go.textContent = todo === 'in' ? 'Sign in with Google' : 'Share this trip';
   }
+  $('chatDo').addEventListener('click', function () {
+    var todo = this.dataset.todo;
+    function done() { chatBusy = false; chatNote = ''; renderChat(); renderTrip(); }
+    function oops(e) { chatBusy = false; chatNote = e.message; renderChat(); }
+    chatBusy = true; chatNote = todo === 'in' ? 'Signing in…' : 'Sharing…'; renderChat();
+    if (todo === 'in') Sync.signIn().then(done, oops);
+    else Sync.shareTrip(trip).then(function () { trip = TM.trips.cur(); Sync.attach(trip, ownData); done(); }, oops);
+  });
   function chatSend() {
     var text = $('chatText').value.trim();
     if (!text) return;
@@ -528,19 +538,6 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   $('chatMic').addEventListener('click', chatMic);
   $('chatText').addEventListener('keydown', function (e) { if (e.key === 'Enter') chatSend(); });
 
-  // One device per Google account (see sync.js).
-  function showLock(msg) {
-    var d = Sync.state.device, on = !!Sync.state.user && d.state === 'other';
-    $('lock').hidden = !on;
-    if (!on) return;
-    $('lockText').textContent = (Sync.state.user.email || 'This Google account') + ' is signed in on your ' + d.label + (d.at ? ', since ' + fmtLocal(d.at) : '') + '.';
-    $('lockMsg').hidden = !msg; $('lockMsg').textContent = msg || '';
-  }
-  $('lockTake').addEventListener('click', function () {
-    showLock('Moving the account to this device…');
-    Sync.useThisDevice().then(function () {}, function (e) { showLock(e.message); });
-  });
-  $('lockOut').addEventListener('click', function () { Sync.signOut(); });
   $('gateName').addEventListener('keydown', function (e) { if (e.key === 'Enter') gateGo(); });
 
   /* ---------- Marking ---------- */
@@ -1106,10 +1103,19 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
       marks.sort(function (a, b) { return a.t - b.t; });
       save(KM, marks); save(KS, st);
     }
-    if (kind === 'restoreTrack') { track = data; save(KT, track); showRoute(); }
+    if (kind === 'updateMarks') {
+      data.forEach(function (p) { var m = marks.filter(function (x) { return x.id === p.id; })[0]; if (m) Sync.patchMark(m, p); });
+      marks.sort(function (a, b) { return a.t - b.t; }); save(KM, marks);
+    }
+    if (kind === 'dropMarks') {
+      data.forEach(function (id) { if (voice && voice.m && voice.m.id === id) stopVoice(); dropAudio(id); if (openId === id) openId = null; if (justId === id) justId = null; });
+      marks = marks.filter(function (m) { return data.indexOf(m.id) < 0; }); save(KM, marks);
+    }
+    if (kind === 'restoreTrack') { track = data; unsaved = 0; save(KT, track); }
+    if (kind === 'device' || kind === 'auth') routeMsg = '';
     if (kind === 'auth') { clearTimeout(gateWait); if (Sync.state.user) save('tm.name', Sync.state.user.name); showGate(); }
     if (kind === 'auth') { joinMsg = ''; tripMsg = ''; driveMsg = ''; folderMsg = ''; clean = { list: null, msg: '', busy: false, openId: null, shots: null }; }
-    showLock(); renderTrip(); renderChat(); renderJoin(); renderSetup();
+    showRoute(); renderTrip(); renderChat(); renderJoin(); renderSetup();
     if (kind === 'trips') renderPick();
     if (kind !== 'status') render();
   }
@@ -1298,7 +1304,12 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
 
   /* ---------- Boot ---------- */
   $('mark').addEventListener('click', addMark);
-  $('routeBtn').addEventListener('click', function () { cfg.rec = !cfg.rec; save('tm.cfg', cfg); saveTrack(); showRoute(); if (cfg.rec && lastFix) recordPoint(lastFix); });
+  $('routeBtn').addEventListener('click', function () {
+    if (!Sync.routeElsewhere()) return;
+    routeMsg = 'Moving the route to this device…'; showRoute();
+    Sync.useThisDevice().then(function () { routeMsg = ''; cfg.rec = true; save('tm.cfg', cfg); showRoute(); }, function (e) { routeMsg = e.message; showRoute(); });
+  }, true);
+  $('routeBtn').addEventListener('click', function () { if (Sync.routeElsewhere()) return; cfg.rec = !cfg.rec; save('tm.cfg', cfg); saveTrack(); showRoute(); if (cfg.rec && lastFix) recordPoint(lastFix); });
   document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') { saveTrack(); Sync.touch(true); } });
   window.addEventListener('pagehide', saveTrack);
   $('voiceStop').addEventListener('click', function () { stopVoice(); });
@@ -1327,7 +1338,18 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   // Ask the browser not to evict saved marks.
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
   // Offline support.
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(function () {});
+  // A new version is fetched in the background. When it is ready just after the app opens, the page loads it at once
+  // instead of on the next open. Later than that it waits, so nothing is interrupted.
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    var hadSW = !!navigator.serviceWorker.controller, opened = Date.now(), swReg = null;
+    navigator.serviceWorker.addEventListener('controllerchange', function () {
+      if (hadSW && Date.now() - opened < 20000 && !voice && !$('chatText').value) { hadSW = false; saveTrack(); location.reload(); }
+    });
+    navigator.serviceWorker.register('sw.js').then(function (r) { swReg = r; }).catch(function () {});
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible' && swReg) { opened = Date.now(); swReg.update().catch(function () {}); }
+    });
+  }
 })();
 </script>
 </body>
