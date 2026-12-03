@@ -164,6 +164,11 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
 .empty b { color: var(--ink); display: block; margin-bottom: 4px; }
 
 /* Slate: full-screen clock to film with the camera */
+#gate { position: fixed; inset: 0; z-index: 30; background: var(--bg); overflow: auto; display: flex; align-items: center; justify-content: center; padding: 24px; }
+.gate-box { width: 100%; max-width: 420px; display: flex; flex-direction: column; gap: 14px; }
+.gate-box h1 { margin: 0; font-size: 1.6rem; }
+.gate-box p { margin: 0; color: var(--muted); }
+.gate-box .btn { flex: 0 0 auto; min-height: 52px; }
 #slate { position: fixed; inset: 0; z-index: 20; background: #000; color: #fff; border: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; text-align: center; }
 #slateTime { font: 800 clamp(3rem, 19vw, 9rem)/1 var(--mono); font-variant-numeric: tabular-nums; }
 #slateDate { font: 600 1.3rem var(--mono); }
@@ -253,6 +258,21 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   <section id="logWrap"></section>
   </div>
 </main>
+
+<!-- First open: say who you are. Google sign-in, or just a name. Every mark carries that name. -->
+<section id="gate" hidden aria-labelledby="gateTitle">
+  <div class="gate-box">
+    <h1 id="gateTitle">Trail Marks</h1>
+    <p>Who is marking? Your name goes on every mark you make.</p>
+    <button class="btn solid" type="button" id="gateGoogle">Sign in with Google</button>
+    <p class="gate-or" id="gateOr">Cannot sign in? Just type your name.</p>
+    <label class="field" for="gateName">Your name
+      <input id="gateName" type="text" maxlength="40" autocomplete="name" autocapitalize="words" placeholder="For example Sam">
+    </label>
+    <button class="btn" type="button" id="gateGo">Continue with this name</button>
+    <div class="msg notice" id="gateMsg" role="status" hidden></div>
+  </div>
+</section>
 
 <button id="slate" type="button" hidden aria-label="Close sync slate">
   <div id="slateDate"></div>
@@ -385,13 +405,38 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     if (changed) { saveMarks(); render(); }
   }
 
+  /* ---------- Who is marking ---------- */
+  // The Google account's name when signed in, otherwise the name typed on first open.
+  function myName() { var u = Sync.state.user; return (u && u.name) || load('tm.name', '') || 'Me'; }
+  function stamp1(m) { m.by = myName(); return m; }
+  var gateWait = null;
+  function showGate(msg) {
+    var known = !!load('tm.name', '') || !!Sync.state.user;
+    $('gate').hidden = known;
+    if (known) return;
+    $('gateGoogle').hidden = !Sync.state.ready;
+    $('gateOr').textContent = Sync.state.ready ? 'Cannot sign in? Just type your name.' : 'Google sign-in needs a connection. For now, just type your name.';
+    $('gateMsg').hidden = !msg; $('gateMsg').textContent = msg || '';
+  }
+  $('gateGoogle').addEventListener('click', function () {
+    showGate('Opening Google sign-in…');
+    Sync.signIn().then(function () {}, function (e) { showGate(e.message + ' You can type your name instead.'); });
+  });
+  function gateGo() {
+    var name = $('gateName').value.trim();
+    if (!name) { showGate('Type your name first.'); return; }
+    save('tm.name', name); showGate(); render(); renderTrip();
+  }
+  $('gateGo').addEventListener('click', gateGo);
+  $('gateName').addEventListener('keydown', function (e) { if (e.key === 'Enter') gateGo(); });
+
   /* ---------- Marking ---------- */
   function addMark() {
     if (trip.closed) return;
     var m = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), n: st.next++, t: Date.now(), tag: '', note: '', gps: 'wait' };
     if (lastFix && m.t - lastFix.ts < FRESH_MS) applyFix(m, lastFix);
     else if (gpsDenied || !('geolocation' in navigator)) m.gps = 'none';
-    marks.push(m);
+    marks.push(stamp1(m));
     var ok = saveMarks(); save(KS, st);
     if (navigator.vibrate) navigator.vibrate(60);
     var b = $('mark'); b.classList.add('hit'); setTimeout(function () { b.classList.remove('hit'); }, 150);
@@ -458,7 +503,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
       var m = v.m;
       if (marks.indexOf(m) < 0) return;
       var text = (v.finalText + ' ' + v.interim).replace(/\s+/g, ' ').trim();
-      if (text) { m.heard = text; m.note = m.note ? m.note + ' — ' + text : text; }
+      if (text) { m.heard = text; m.note = m.note ? m.note + ' — ' + text : text; stamp1(m); }
       var blob = v.chunks.length ? new Blob(v.chunks, { type: (v.rec.mimeType || 'audio/webm').split(';')[0] }) : null;
       (blob ? TM.audioPut(m.id, blob).then(function () { m.audio = blob.type; }, function () { m.audioLost = true; }) : Promise.resolve()).then(function () {
         saveMarks(); render();
@@ -592,7 +637,9 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     // Account
     if (!S.ready) p.appendChild(para('Sharing is not available right now. Open the app once with signal to turn it on.'));
     else if (S.user) p.appendChild(h('div', { class: 'row' }, [h('span', { class: 'who', text: 'Signed in as ' + S.user.name + (S.user.email ? ' (' + S.user.email + ')' : '') + (S.appOwner ? ' · app owner' : '') }), btn('Sign out', '', function () { Sync.signOut(); })]));
-    else p.appendChild(h('div', { class: 'row' }, [btn('Sign in with Google', 'solid', function () { tripMsg = 'Opening Google sign-in…'; renderTrip(); doSignIn(); })]));
+    else p.appendChild(h('div', { class: 'row' }, [h('span', { class: 'who', text: 'Marking as ' + myName() + ' · not signed in' }),
+      btn('Sign in with Google', 'solid', function () { tripMsg = 'Opening Google sign-in…'; renderTrip(); doSignIn(); }),
+      btn('Change name', '', function () { try { localStorage.removeItem('tm.name'); } catch (e) {} $('gateName').value = ''; showGate(); })]));
     if (tripMsg) p.appendChild(h('div', { class: 'msg notice', role: 'status', text: tripMsg }));
 
     // Sharing
@@ -723,7 +770,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     if (focusId && $(focusId)) $(focusId).focus();
   }
   // The drop-down under the trip name: Add trip on top, then the trips, then joining one from an invite link.
-  var pickMsg = '', pickMode = '';
+  var pickMsg = '', pickMode = '', pickBusy = false;
   function renderPick() {
     var p = $('pickPanel');
     if (p.hidden) return;
@@ -742,9 +789,18 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
       var create = function () {
         var name = $('newTripName').value.trim();
         if (!name) { pickMsg = 'Give the trip a name first.'; renderPick(); return; }
+        if (pickBusy) return;
         var t = TM.trips.add({ name: name });
         TM.save('tm.setup', t.id);                 // the new trip opens with its set-up section
-        openTrip(t.id);
+        if (!Sync.state.user) { openTrip(t.id); return; }
+        // Signed in: make the trip's photo folder now. The Google window has to open straight from this tap.
+        var tokenP = Sync.driveToken();
+        pickBusy = true; pickMsg = 'Creating the trip and its photo folder in your Google Drive…'; renderPick();
+        tokenP.then(function (token) { return Drive.createShared(token, 'Trail Marks - ' + name); }).then(function (id) {
+          TM.trips.update(t.id, { driveFolder: id });
+          TM.save('tm.setupMsg', 'Created the folder “Trail Marks - ' + name + '” in your Google Drive.');
+        }, function (e) { TM.save('tm.setupMsg', 'The photo folder was not created. ' + e.message + ' You can create it below.'); })
+          .then(function () { openTrip(t.id); });
       };
       var nf = field('newTripName', 'Name of the new trip', 'For example Moab 2026', '80');
       nf.addEventListener('keydown', function (e) { if (e.key === 'Enter') create(); });
@@ -820,7 +876,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
 
     p.appendChild(h('h2', { text: '2. Photo folder in Google Drive' }));
     if (trip.driveFolder) {
-      p.appendChild(para('This trip has a photo folder. Photos and videos put in it appear on the Trip map.'));
+      p.appendChild(para('This trip has a photo folder in your Google Drive. Share it with your group as Editor; photos and videos put in it appear on the Trip map. Anyone on the trip can copy it with “Save a copy to my Google Drive” under the settings icon.'));
       p.appendChild(h('div', { class: 'row' }, [h('a', { class: 'btn', href: Drive.folderUrl(trip.driveFolder), target: '_blank', rel: 'noopener', text: 'Open the photo folder' })]));
     } else {
       p.appendChild(para('Everyone puts their original photos and videos in one Google Drive folder, and they appear on the Trip map. Make a new folder, or use one you already have.'));
@@ -879,7 +935,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   function tripJson() {
     return JSON.stringify({ app: 'Trail Marks', saved: new Date().toISOString(), trip: { name: trip.name, closed: !!trip.closed },
       members: Sync.state.members.map(function (m) { return { name: m.name, organizer: !!m.owner }; }),
-      marks: allMarks().map(function (m) { return { by: m.other ? m.by : 'me', n: m.n, time: new Date(m.t).toISOString(), lat: m.gps === 'ok' ? m.lat : null, lon: m.gps === 'ok' ? m.lon : null, elevation_m: m.alt == null ? null : m.alt, tag: m.tag || '', note: m.note || '', voice: !!m.audio }; }),
+      marks: allMarks().map(function (m) { return { by: m.by || myName(), n: m.n, time: new Date(m.t).toISOString(), lat: m.gps === 'ok' ? m.lat : null, lon: m.gps === 'ok' ? m.lon : null, elevation_m: m.alt == null ? null : m.alt, tag: m.tag || '', note: m.note || '', voice: !!m.audio }; }),
       route: track, other_routes: Sync.state.others.routes.map(function (r) { return { name: r.name, points: r.pts }; }) }, null, 1);
   }
   function saveToDrive() {
@@ -938,13 +994,14 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
       save(KM, marks); save(KS, st);
     }
     if (kind === 'restoreTrack') { track = data; save(KT, track); showRoute(); }
+    if (kind === 'auth') { clearTimeout(gateWait); if (Sync.state.user) save('tm.name', Sync.state.user.name); showGate(); }
     if (kind === 'auth') { joinMsg = ''; tripMsg = ''; driveMsg = ''; folderMsg = ''; clean = { list: null, msg: '', busy: false, openId: null, shots: null }; }
     renderTrip(); renderJoin(); renderSetup();
     if (kind === 'trips') renderPick();
     if (kind !== 'status') render();
   }
 
-  function setTag(m, tag) { m.tag = m.tag === tag ? '' : tag; saveMarks(); render(); }
+  function setTag(m, tag) { m.tag = m.tag === tag ? '' : tag; stamp1(m); saveMarks(); render(); }
   function chipRow(m) {
     return h('div', { class: 'chips' }, TAGS.map(function (tag) {
       return h('button', { class: 'chip', type: 'button', 'aria-pressed': String(m.tag === tag), text: tag, onclick: function () { setTag(m, tag); } });
@@ -967,7 +1024,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     }
     var note = h('input', { class: 'note-input', id: 'note-' + m.id, type: 'text', placeholder: 'Add a note (what happened?)', 'aria-label': 'Note for mark ' + m.n });
     note.value = m.note;
-    note.addEventListener('change', function () { m.note = note.value.trim(); saveMarks(); render(); });
+    note.addEventListener('change', function () { m.note = note.value.trim(); stamp1(m); saveMarks(); render(); });
     var copy = h('button', { class: 'btn', type: 'button', text: 'Copy coordinates' });
     copy.addEventListener('click', function () {
       copyText(m.lat.toFixed(6) + ', ' + m.lon.toFixed(6)).then(function (ok) { copy.textContent = ok ? 'Copied' : 'Copy failed'; });
@@ -997,7 +1054,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     } else loc = m.gps === 'wait' ? 'Waiting for GPS fix…' : 'No location (time only)';
     if (m.audio) loc += ' · voice note';
     var meta = h('div', { class: 'meta' }, [
-      m.other ? h('b', { class: 'by', text: m.by + ' · ' }) : null,
+      h('b', { class: 'by', text: (m.by || myName()) + ' · ' }),
       m.tag ? h('b', { text: m.tag + ' · ' }) : null,
       m.note ? h('b', { text: m.note + ' · ' }) : null,
       document.createTextNode(loc)
@@ -1059,7 +1116,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
     var rows = [['by', 'mark', 'local_time', 'utc_time', 'latitude', 'longitude', 'accuracy_m', 'elevation_m', 'speed_mps', 'heading_deg', 'tag', 'note', 'clip_offset']];
     allMarks().forEach(function (m) {
       var ok = m.gps === 'ok', off = clipOffset(m), r = function (v, d) { return v == null ? '' : v.toFixed(d); };
-      rows.push([m.other ? m.by : 'me', m.n, fmtLocal(m.t), new Date(m.t).toISOString(), ok ? m.lat.toFixed(6) : '', ok ? m.lon.toFixed(6) : '',
+      rows.push([m.by || myName(), m.n, fmtLocal(m.t), new Date(m.t).toISOString(), ok ? m.lat.toFixed(6) : '', ok ? m.lon.toFixed(6) : '',
         ok ? r(m.acc, 0) : '', ok ? r(m.alt, 0) : '', ok ? r(m.spd, 1) : '', ok ? r(m.hdg, 0) : '', m.tag, m.note, off == null ? '' : fmtOffset(off)]);
     });
     return rows.map(function (r) { return r.map(csvCell).join(','); }).join('\r\n') + '\r\n';
@@ -1068,7 +1125,7 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   function toText() {
     return allMarks().map(function (m) {
       var off = clipOffset(m);
-      return (m.other ? m.by + ' ' : '') + '#' + m.n + '  ' + fmtLocal(m.t) + (off == null ? '' : '  [' + fmtOffset(off) + ' into clip]') +
+      return (m.by || myName()) + ' #' + m.n + '  ' + fmtLocal(m.t) + (off == null ? '' : '  [' + fmtOffset(off) + ' into clip]') +
         (m.gps === 'ok' ? '  ' + m.lat.toFixed(6) + ', ' + m.lon.toFixed(6) : '  (no location)') +
         (m.tag ? '  ' + m.tag : '') + (m.note ? '  — ' + m.note : '');
     }).join('\n');
@@ -1146,6 +1203,8 @@ a.tool { display: flex; align-items: center; justify-content: center; text-decor
   window.addEventListener('offline', renderTrip);
   Sync.init(onSync); Sync.attach(trip, ownData);
   window.__tm = { Sync: Sync };
+  if (Sync.state.ready && !load('tm.name', '')) gateWait = setTimeout(showGate, 2500); else showGate();
+  var firstMsg = load('tm.setupMsg', ''); if (firstMsg) { setupMsg = firstMsg; try { localStorage.removeItem('tm.setupMsg'); } catch (e) {} }
   render(); renderTrip(); renderJoin(); renderSetup(); showRoute(); showVoiceRow(); startGps();
   setInterval(function () { expirePending(); showGps(); }, 5000);
 
